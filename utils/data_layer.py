@@ -1,401 +1,266 @@
-"""
-Data layer for efficient querying using DuckDB
-Handles real e-commerce sales data with robust error handling
-"""
-import duckdb
-import pandas as pd
-from typing import Optional, List, Dict, Any
-import os
+"""A private in-memory sales snapshot for one conversation owner."""
+
 import logging
+from io import BytesIO
 from pathlib import Path
+from threading import RLock, Timer
+from zipfile import ZipFile
+
+import duckdb
+import numpy as np
+import pandas as pd
+
 from config import settings
+from utils.sql_policy import COLUMNS, MAX_ROWS, checked_sql
 
 logger = logging.getLogger(__name__)
+REQUIRED = {"order_id", "date", "amount", "revenue", "status", "state", "category", "quantity"}
+MAX_UPLOAD_ROWS = 200_000
+PROFIT_RATE = 0.30
 
-# Get the base directory (where app.py is located)
-BASE_DIR = Path(__file__).parent.parent.resolve()
+
+def read_upload(content: bytes, suffix: str) -> pd.DataFrame:
+    """Decode user uploads in memory. Source paths never come from a browser."""
+    if not 0 < len(content) <= settings.max_upload_mb * 1024**2:
+        raise ValueError("Invalid upload size.")
+    source = BytesIO(content)
+    if suffix == ".csv":
+        frame = pd.read_csv(source, dtype={"order_id": str}, nrows=MAX_UPLOAD_ROWS + 1)
+    elif suffix == ".xlsx":
+        with ZipFile(source) as workbook:
+            if sum(i.file_size for i in workbook.infolist()) > 80 * 1024**2:
+                raise ValueError("Workbook is too large.")
+        source.seek(0)
+        frame = pd.read_excel(source, dtype={"order_id": str}, nrows=MAX_UPLOAD_ROWS + 1)
+    elif suffix == ".json":
+        frame = pd.read_json(source, orient="records", dtype={"order_id": str})
+    else:
+        raise ValueError("Unsupported file format.")
+    if not 0 < len(frame) <= MAX_UPLOAD_ROWS or len(frame.columns) > 100:
+        raise ValueError("Invalid row or column count.")
+    return frame
+
+
+def reporting_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    """Normalize the public reporting schema and discard all other columns."""
+    if frame.empty or not frame.columns.is_unique or REQUIRED - set(frame.columns):
+        raise ValueError("Missing sales fields or empty dataset.")
+    if "currency" in frame and not frame.currency.dropna().astype(str).str.upper().eq("INR").all():
+        raise ValueError("Only INR datasets are supported.")
+    df = frame.loc[:, frame.columns.isin(COLUMNS)].copy()
+    if pd.api.types.is_numeric_dtype(df["date"]):
+        raise ValueError("Expected calendar dates.")
+    df["date"] = pd.to_datetime(df["date"], errors="raise", format="ISO8601")
+    if isinstance(df["date"].dtype, pd.DatetimeTZDtype):
+        raise ValueError("Expected local calendar dates.")
+    if df.date.isna().any() or df.order_id.isna().any():
+        raise ValueError("Missing date or order identifier.")
+    for name in ("amount", "quantity", "revenue"):
+        if pd.api.types.is_bool_dtype(df[name]):
+            raise ValueError("A boolean cannot represent a sales measure.")
+        values = pd.to_numeric(df[name], errors="raise")
+        if values.isna().any() or not np.isfinite(values).all() or (values < 0).any():
+            raise ValueError("Invalid sales amounts or quantities.")
+        df[name] = values
+    for col in (
+        "state",
+        "category",
+        "status",
+        "order_id",
+        "sku",
+        "size",
+        "city",
+        "fulfilment",
+        "sales_channel",
+    ):
+        values = (
+            df[col].astype("string").str.strip()
+            if col in df
+            else pd.Series(pd.NA, index=df.index, dtype="string")
+        )
+        if values.str.len().gt(200).any() or (col == "order_id" and values.eq("").any()):
+            raise ValueError("Invalid identifier or label length.")
+        df[col] = values.fillna("Unknown").replace("", "Unknown")
+    df["year"], df["month"], df["quarter"] = df.date.dt.year, df.date.dt.month, df.date.dt.quarter
+    df["month_name"] = df.date.dt.month_name()
+    df["quarter_name"] = "Q" + df.quarter.astype(str)
+    df["is_cancelled"] = df.status.str.contains("cancel", case=False)
+    df["is_shipped"] = df.status.str.contains("shipped", case=False)
+    if (df.is_cancelled & df.revenue.ne(0)).any():
+        raise ValueError("Cancelled lines must have zero revenue.")
+    if "is_b2b" in df:
+        raw = df.is_b2b.astype("string").str.lower().str.strip()
+        flag = raw.map({"true": True, "false": False, "1": True, "0": False})
+        if (raw.notna() & flag.isna()).any():
+            raise ValueError("Invalid B2B flag.")
+        df["is_b2b"] = flag.astype("boolean")
+    else:
+        df["is_b2b"] = pd.Series(pd.NA, index=df.index, dtype="boolean")
+    df["estimated_profit"] = df.revenue * PROFIT_RATE
+    df["unit_price"] = df.amount / df.quantity.where(df.quantity > 0)
+    return df
 
 
 class DataLayer:
-    """Efficient data querying using DuckDB with production-grade error handling"""
-    
-    def __init__(self, csv_path: Optional[str] = None, db_path: Optional[str] = None):
-        """
-        Initialize data layer
-        
-        Args:
-            csv_path: Path to CSV file (processed data)
-            db_path: Path to DuckDB database
-        """
-        # Use absolute path relative to project root
-        default_csv = BASE_DIR / "data" / "processed_sales_data.csv"
-        
-        if csv_path:
-            self.csv_path = csv_path
-        elif default_csv.exists():
-            self.csv_path = str(default_csv)
-        else:
-            # Fallback to settings
-            self.csv_path = settings.data_path
-            
-        logger.info(f"📁 Data path: {self.csv_path}")
-        logger.info(f"📁 File exists: {os.path.exists(self.csv_path)}")
-        
-        self.db_path = db_path or settings.duckdb_path
-        self.conn = None
-        self.schema_info = None
-        self._initialize_database()
-    
-    def _initialize_database(self):
-        """Initialize DuckDB connection and load data with error handling"""
-        try:
-            # Use in-memory database to avoid file conflicts on Streamlit Cloud
-            if self.db_path == ":memory:" or not self.db_path:
-                self.conn = duckdb.connect(":memory:")
-                logger.info("📂 Connected to in-memory DuckDB")
-            else:
-                self.conn = duckdb.connect(self.db_path)
-                logger.info(f"📂 Connected to DuckDB: {self.db_path}")
-            
-            # Check if table already exists (for cached connections)
-            try:
-                existing = self.conn.execute("SELECT COUNT(*) FROM sales").fetchone()[0]
-                if existing > 0:
-                    logger.info(f"Using existing table with {existing:,} records")
-                    self.schema_info = self._get_schema()
-                    return
-            except:
-                pass  # Table doesn't exist, continue loading
-            
-            # Load data from path if exists
-            if os.path.exists(self.csv_path):
-                self.load_file(self.csv_path)
-            else:
-                logger.warning(f"File not found: {self.csv_path}")
-                print(f"File not found: {self.csv_path}")
-                
-        except Exception as e:
-            logger.error(f"❌ Error initializing database: {e}")
-            print(f"❌ Initialization failed: {e}")
-            # Don't raise - allow app to continue with limited functionality
-    
-    def _create_indexes(self):
-        """Create indexes on key columns"""
-        try:
-            # Get available columns
-            cols = self.conn.execute("DESCRIBE sales").fetchdf()['column_name'].tolist()
-            
-            # Create indexes on common query columns
-            index_columns = [
-                'date', 'year', 'month', 'quarter', 
-                'category', 'state', 'status', 'sku'
-            ]
-            
-            for col in index_columns:
-                if col in cols:
-                    try:
-                        self.conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{col} ON sales({col})")
-                    except:
-                        pass  # Index might already exist or column might not support indexing
-                        
-            logger.info("✅ Created indexes on key columns")
-        except Exception as e:
-            logger.warning(f"⚠️  Could not create all indexes: {e}")
-    
-    def _fallback_load(self):
-        """Fallback method to load data using pandas"""
-        try:
-            logger.info("🔄 Attempting fallback load with pandas...")
-            df = pd.read_csv(self.csv_path, low_memory=False)
-            
-            # Check if table exists first
-            try:
-                existing = self.conn.execute("SELECT COUNT(*) FROM sales").fetchone()[0]
-                if existing > 0:
-                    logger.info(f"✅ Table already exists with {existing:,} records")
-                    return
-            except:
-                pass
-            
-            # Create table from dataframe
-            self.conn.execute("CREATE TABLE IF NOT EXISTS sales AS SELECT * FROM df")
-            
-            row_count = self.conn.execute("SELECT COUNT(*) FROM sales").fetchone()[0]
-            logger.info(f"✅ Fallback load successful: {row_count:,} records")
-            print(f"✅ Fallback load successful: {row_count:,} records")
-            
-        except Exception as e:
-            logger.error(f"❌ Fallback load also failed: {e}")
-            print(f"❌ Fallback load also failed: {e}")
-    
-    def load_file(self, file_path: str):
-        """Load a file (CSV, Excel, or JSON) into DuckDB"""
-        try:
-            file_ext = Path(file_path).suffix.lower()
-            logger.info(f"📊 Loading {file_ext} data from {file_path}...")
-            
-            # Check if table already exists, drop if we are loading new data
-            try:
-                self.conn.execute("DROP TABLE IF EXISTS sales")
-            except:
-                pass
+    """Trusted ingest and dashboard queries are separate from the model SQL path."""
 
-            if file_ext == '.csv':
-                self.conn.execute(f"""
-                    CREATE TABLE sales AS 
-                    SELECT * FROM read_csv_auto('{file_path}', 
-                        ignore_errors=true,
-                        null_padding=true
-                    )
-                """)
-            elif file_ext in ['.xlsx', '.xls']:
-                df = pd.read_excel(file_path)
-                self.conn.execute("CREATE TABLE sales AS SELECT * FROM df")
-            elif file_ext == '.json':
-                df = pd.read_json(file_path)
-                self.conn.execute("CREATE TABLE sales AS SELECT * FROM df")
-            elif file_ext == '.parquet':
-                 self.conn.execute(f"CREATE TABLE sales AS SELECT * FROM read_parquet('{file_path}')")
-            else:
-                raise ValueError(f"Unsupported file format: {file_ext}")
+    def __init__(self, csv_path=None, db_path=None):
+        if db_path not in (None, ":memory:"):
+            raise ValueError("A session database must be in memory.")
+        self.csv_path = str(csv_path or settings.data_path)
+        self._lock = RLock()
+        self.conn = duckdb.connect(
+            ":memory:",
+            config={
+                "enable_external_access": False,
+                "allow_unsigned_extensions": False,
+                "autoinstall_known_extensions": False,
+                "autoload_known_extensions": False,
+                "python_enable_replacements": False,
+                "threads": 2,
+                "memory_limit": "512MB",
+            },
+        )
+        self.version = 0
+        self.excluded_rows = 0
+        self._stats = None
+        self.year_range = None
+        self.schema_info = pd.DataFrame()
+        self.load_file(self.csv_path)
 
-            # Create indexes for better performance
-            self._create_indexes()
-            
-            # Store schema info
-            self.schema_info = self._get_schema()
-            
-            # Get row count
-            row_count = self.conn.execute("SELECT COUNT(*) FROM sales").fetchone()[0]
-            logger.info(f"Loaded {row_count:,} records into DuckDB")
-            print(f"Loaded {row_count:,} records into DuckDB")
-            return True
-        except Exception as e:
-            logger.error(f"❌ Error loading file {file_path}: {e}")
-            print(f"❌ Error loading file {file_path}: {e}")
+    def load_file(self, file_path):
+        """Server-side paths only. Failed reads leave the active snapshot untouched."""
+        try:
+            path = Path(file_path)
+            if path.suffix.lower() == ".parquet":
+                frame = pd.read_parquet(path)
+            elif path.suffix.lower() == ".csv":
+                frame = pd.read_csv(path, dtype={"order_id": str}, low_memory=False)
+            else:
+                frame = read_upload(path.read_bytes(), path.suffix.lower())
+            return self.load_frame(frame)
+        except Exception as exc:
+            logger.warning("Dataset read failed (%s)", type(exc).__name__)
             return False
 
-    def _get_schema(self) -> pd.DataFrame:
-        """Get current table schema"""
+    def load_frame(self, frame):
         try:
-            return self.conn.execute("DESCRIBE sales").fetchdf()
-        except:
-            return pd.DataFrame()
-    
+            excluded = 0
+            if "data_source" in frame:
+                # The published mixed extract includes an unidentified international
+                # line. Never assume its currency or invent a unique order ID.
+                outside = (
+                    frame.data_source.astype("string")
+                    .str.strip()
+                    .str.casefold()
+                    .eq("international")
+                    .fillna(False)
+                )
+                excluded = int(outside.sum())
+                frame = frame.loc[~outside]
+            clean = reporting_frame(frame)
+            with self._lock:
+                self.conn.register("staged_sales", clean)
+                try:
+                    self.conn.execute("BEGIN TRANSACTION")
+                    self.conn.execute("CREATE OR REPLACE TABLE sales AS SELECT * FROM staged_sales")
+                    schema = self.conn.execute("DESCRIBE sales").fetchdf()
+                    years = self.conn.execute("SELECT min(year), max(year) FROM sales").fetchone()
+                    self.conn.execute("COMMIT")
+                except Exception:
+                    self.conn.execute("ROLLBACK")
+                    raise
+                finally:
+                    self.conn.unregister("staged_sales")
+                self.schema_info, self.year_range = schema, years
+                self._stats = None
+                self.excluded_rows = excluded
+                self.version += 1
+            return True
+        except Exception as exc:
+            logger.warning("Snapshot rejected (%s)", type(exc).__name__)
+            return False
+
     def execute_query(self, query: str) -> pd.DataFrame:
-        """
-        Execute SQL query and return results as DataFrame
-        
-        Args:
-            query: SQL query string
-            
-        Returns:
-            DataFrame with query results
-        """
-        try:
-            result = self.conn.execute(query).fetchdf()
-            return result
-        except Exception as e:
-            print(f"❌ Query execution error: {e}")
-            raise
-            
-    def get_raw_data(self, limit: int = 500) -> pd.DataFrame:
-        """
-        Get raw sample data from the database
-        
-        Args:
-            limit: Maximum number of records to return
-            
-        Returns:
-            DataFrame with raw records
-        """
-        try:
-            return self.conn.execute(f"SELECT * FROM sales LIMIT {limit}").fetchdf()
-        except Exception as e:
-            logger.error(f"Error getting raw data: {e}")
-            return pd.DataFrame()
-    
-    def get_summary_stats(self) -> Dict[str, Any]:
-        """Get summary statistics of the real Amazon sales dataset"""
-        try:
-            stats = {}
-            
-            # Overall stats
-            overall = self.conn.execute("""
-                SELECT 
-                    COUNT(*) as total_orders,
-                    SUM(revenue) as total_revenue,
-                    SUM(estimated_profit) as total_profit,
-                    AVG(amount) as avg_order_value,
-                    MIN(date) as start_date,
-                    MAX(date) as end_date,
-                    SUM(CASE WHEN is_cancelled THEN 1 ELSE 0 END) as cancelled_orders
+        """The sole execution path for generated SQL. Limit before materialization."""
+        sql = checked_sql(query)
+        with self._lock:
+            timer = Timer(settings.sql_timeout_seconds, self.conn.interrupt)
+            timer.daemon = True
+            timer.start()
+            try:
+                result = self.conn.execute(
+                    f"SELECT * FROM ({sql}) AS report LIMIT {MAX_ROWS + 1}"
+                ).fetchdf()
+                if len(result) > MAX_ROWS:
+                    raise ValueError("Narrow the result before displaying it.")
+                return result
+            finally:
+                timer.cancel()
+                timer.join()
+
+    def get_raw_data(self, limit=500):
+        with self._lock:
+            return self.conn.execute(
+                "SELECT * EXCLUDE (order_id) FROM sales LIMIT ?", [max(0, min(500, int(limit)))]
+            ).fetchdf()
+
+    def get_summary_stats(self):
+        """Dashboard totals and ratios use distinct orders, including multi-line orders."""
+        with self._lock:
+            if self._stats is not None:
+                return self._stats
+            if not self.version:
+                return {}
+            row = self.conn.execute("""
+                SELECT COUNT(DISTINCT order_id), SUM(revenue), SUM(estimated_profit),
+                       SUM(amount) / COUNT(DISTINCT order_id), MIN(date), MAX(date),
+                       COUNT(DISTINCT CASE WHEN is_cancelled THEN order_id END), COUNT(*)
                 FROM sales
             """).fetchone()
-            
-            stats["overall"] = {
-                "total_orders": overall[0],
-                "total_revenue": round(overall[1] or 0, 2),
-                "total_profit": round(overall[2] or 0, 2),
-                "avg_order_value": round(overall[3] or 0, 2),
-                "date_range": f"{overall[4]} to {overall[5]}",
-                "cancelled_orders": overall[6]
+            stats = {
+                "overall": {
+                    "total_orders": row[0],
+                    "total_revenue": round(row[1], 2),
+                    "total_profit": round(row[2], 2),
+                    "avg_order_value": round(row[3], 2),
+                    "date_range": f"{row[4]:%Y-%m-%d} to {row[5]:%Y-%m-%d}",
+                    "cancelled_orders": row[6],
+                    "rows": row[7],
+                }
             }
-            
-            # By state
-            states = self.conn.execute("""
-                SELECT 
-                    state,
-                    SUM(revenue) as revenue,
-                    COUNT(*) as orders
-                FROM sales
-                WHERE state IS NOT NULL
-                GROUP BY state
-                ORDER BY revenue DESC
-                LIMIT 10
-            """).fetchdf()
-            stats["top_states"] = states.to_dict('records')
-            
-            # By category
-            categories = self.conn.execute("""
-                SELECT 
-                    category,
-                    SUM(revenue) as revenue,
-                    COUNT(*) as orders
-                FROM sales
-                WHERE category IS NOT NULL
-                GROUP BY category
-                ORDER BY revenue DESC
-            """).fetchdf()
-            stats["by_category"] = categories.to_dict('records')
-            
-            # Monthly trends
-            monthly = self.conn.execute("""
-                SELECT 
-                    year,
-                    month,
-                    SUM(revenue) as revenue,
-                    SUM(estimated_profit) as profit,
-                    COUNT(*) as orders
-                FROM sales
-                GROUP BY year, month
-                ORDER BY year, month
-            """).fetchdf()
-            stats["monthly_trend"] = monthly.to_dict('records')
-            
-            # By status
-            status_df = self.conn.execute("""
-                SELECT 
-                    status,
-                    COUNT(*) as orders
-                FROM sales
-                WHERE status IS NOT NULL
-                GROUP BY status
-                ORDER BY orders DESC
-            """).fetchdf()
-            stats["by_status"] = status_df.to_dict('records')
-            
-            # By fulfillment (B2B vs B2C)
-            fulfillment_df = self.conn.execute("""
-                SELECT 
-                    CASE WHEN is_b2b THEN 'B2B' ELSE 'B2C' END as method,
-                    SUM(revenue) as revenue
-                FROM sales
-                GROUP BY method
-            """).fetchdf()
-            stats["by_fulfillment"] = fulfillment_df.to_dict('records')
-            
+            queries = {
+                "top_states": """SELECT state, SUM(revenue) AS revenue, COUNT(DISTINCT order_id) AS orders
+                                 FROM sales GROUP BY state ORDER BY revenue DESC, state LIMIT 10""",
+                "by_category": """SELECT category, SUM(revenue) AS revenue, COUNT(DISTINCT order_id) AS orders
+                                  FROM sales GROUP BY category ORDER BY revenue DESC, category LIMIT 100""",
+                "monthly_trend": """SELECT year, month, SUM(revenue) AS revenue, SUM(estimated_profit) AS profit,
+                                    COUNT(DISTINCT order_id) AS orders FROM sales GROUP BY year, month
+                                    ORDER BY year, month""",
+                "by_status": """SELECT status, COUNT(DISTINCT order_id) AS orders FROM sales
+                                GROUP BY status ORDER BY orders DESC LIMIT 100""",
+                "by_fulfillment": """SELECT CASE WHEN is_b2b THEN 'B2B' WHEN NOT is_b2b THEN 'B2C'
+                                     ELSE 'Unknown' END AS method, SUM(revenue) AS revenue
+                                     FROM sales GROUP BY method""",
+            }
+            for key, sql in queries.items():
+                stats[key] = self.conn.execute(sql).fetchdf().to_dict("records")
+            self._stats = stats
             return stats
-            
-        except Exception as e:
-            logger.error(f"❌ Error getting summary stats: {e}")
-            return {}
-    
-    def get_schema_context(self) -> str:
-        """Get schema context for LLM with real Amazon sales data structure"""
-        if self.schema_info is not None and len(self.schema_info) > 0:
-            schema_str = "Database: 'sales' table\nColumns:\n"
-            for _, row in self.schema_info.iterrows():
-                schema_str += f"- {row['column_name']}: {row['column_type']}\n"
-            return schema_str
-        
-        # Fallback schema documentation for Amazon sales data
-        return """
-Database: 'sales' table
-Columns:
-- order_id: VARCHAR (unique order identifier)
-- date: DATE (order date)
-- status: VARCHAR (order status: Shipped, Cancelled, etc.)
-- fulfilment: VARCHAR (Amazon, Merchant)
-- sales_channel: VARCHAR (Amazon.in)
-- service_level: VARCHAR (Standard, Expedited)
-- style: VARCHAR (product style)
-- sku: VARCHAR (stock keeping unit)
-- category: VARCHAR (product category)
-- size: VARCHAR (product size)
-- asin: VARCHAR (Amazon Standard Identification Number)
-- courier_status: VARCHAR (shipping status)
-- quantity: INTEGER (quantity ordered)
-- currency: VARCHAR (INR)
-- amount: DOUBLE (order amount)
-- city: VARCHAR (shipping city)
-- state: VARCHAR (shipping state)
-- postal_code: VARCHAR (postal code)
-- country: VARCHAR (country)
-- is_b2b: BOOLEAN (business-to-business flag)
-- year: INTEGER (extracted year)
-- month: INTEGER (extracted month)
-- month_name: VARCHAR (month name)
-- quarter: INTEGER (extracted quarter)
-- quarter_name: VARCHAR (quarter name)
-- order_value_category: VARCHAR (small/medium/large based on amount)
-- is_cancelled: BOOLEAN (true if status is Cancelled)
-- is_shipped: BOOLEAN (true if order is shipped)
-- revenue: DOUBLE (amount for non-cancelled orders)
-- estimated_profit: DOUBLE (estimated 20% profit on revenue)
-- unit_price: DOUBLE (price per unit)
 
-Common query patterns:
-- Revenue analysis: SELECT SUM(revenue) FROM sales WHERE status != 'Cancelled'
-- Top categories: SELECT category, SUM(revenue) as total FROM sales GROUP BY category ORDER BY total DESC
-- Monthly trends: SELECT year, month, SUM(revenue) FROM sales GROUP BY year, month ORDER BY year, month
-- Regional performance: SELECT state, COUNT(*) as orders, SUM(revenue) FROM sales GROUP BY state
-- Cancellation rate: SELECT is_cancelled, COUNT(*) FROM sales GROUP BY is_cancelled
-"""
-    
-    def validate_query_result(self, df: pd.DataFrame) -> bool:
-        """
-        Validate query results
-        
-        Args:
-            df: DataFrame to validate
-            
-        Returns:
-            True if valid, False otherwise
-        """
-        if df is None or df.empty:
-            return False
-        return True
-    
+    def get_schema_context(self):
+        return "sales: " + ", ".join(sorted(COLUMNS))
+
     def close(self):
-        """Close database connection"""
-        if self.conn:
-            self.conn.close()
-    
+        self.conn.close()
+
     def __enter__(self):
         return self
-    
-    def __exit__(self, exc_type, exc_val, exc_tb):
+
+    def __exit__(self, *_):
         self.close()
 
 
-# Singleton instance
-_data_layer_instance = None
-
-
-def get_data_layer() -> DataLayer:
-    """Get singleton instance of DataLayer"""
-    global _data_layer_instance
-    if _data_layer_instance is None:
-        _data_layer_instance = DataLayer()
-    return _data_layer_instance
+def get_data_layer():
+    """The caller owns the connection. Never share it across Streamlit sessions."""
+    return DataLayer()

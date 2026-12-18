@@ -1,14 +1,10 @@
-"""
-Edge Case Handler — Production-grade edge case detection and handling
-with data layer integration, rate limiting, multi-language detection,
-and empty result prediction.
-"""
-from typing import Dict, List, Optional, Tuple, Any
+"""Handle common input errors and enforce a per-session request budget."""
+
+import logging
 import re
 import time
-import logging
-from difflib import SequenceMatcher
 from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -16,6 +12,7 @@ logger = logging.getLogger(__name__)
 @dataclass
 class EdgeCaseResult:
     """Result of edge case handling"""
+
     is_edge_case: bool
     edge_case_type: Optional[str]
     message: Optional[str]
@@ -49,14 +46,7 @@ class RateLimiter:
 
 
 class EdgeCaseHandler:
-    """
-    Production-grade edge case handler with:
-    - Data layer integration for real-time entity validation
-    - Rate limiting
-    - Multi-language fragment detection
-    - Empty result prediction
-    - Enhanced typo correction with DB-backed vocabulary
-    """
+    """Validate questions against the current snapshot."""
 
     def __init__(self, data_layer=None):
         self.data_layer = data_layer
@@ -69,34 +59,80 @@ class EdgeCaseHandler:
 
         # Out of scope patterns
         self.out_of_scope_patterns = [
-            r'\b(weather|news|sports|politics|recipes?|movies?|music|games?)\b',
-            r'\b(who is|what is the capital|tell me about|biography)\b',
-            r'\b(joke|story|poem|song|lyrics)\b',
-            r'\b(calculate|compute|solve)(?!.*\b(sales|revenue|profit|orders?)\b)\b',
-            r'\b(code|program|debug|compile|script)\b',
-            r'\b(medical|health|diagnosis|symptoms)\b',
-            r'\b(stock\s*market|crypto|bitcoin|invest)\b',
+            r"\b(weather|news|sports|politics|recipes?|movies?|music|games?)\b",
+            r"\b(who is|what is the capital|tell me about|biography)\b",
+            r"\b(joke|story|poem|song|lyrics)\b",
+            r"\b(calculate|compute|solve)(?!.*\b(sales|revenue|profit|orders?)\b)\b",
+            r"\b(code|program|debug|compile|script)\b",
+            r"\b(medical|health|diagnosis|symptoms)\b",
+            r"\b(stock\s*market|crypto|bitcoin|invest)\b",
         ]
 
         # Retail domain keywords
         self.retail_keywords = [
-            'sales', 'revenue', 'profit', 'order', 'orders', 'customer', 'customers',
-            'product', 'products', 'category', 'categories', 'region', 'state', 'states',
-            'month', 'quarter', 'year', 'trend', 'growth', 'decline', 'top', 'bottom',
-            'best', 'worst', 'average', 'total', 'count', 'sum', 'compare', 'comparison',
-            'shipped', 'cancelled', 'pending', 'b2b', 'b2c', 'amazon', 'sku', 'asin',
-            'kurta', 'saree', 'blouse', 'western', 'dress', 'ethnic', 'set',
-            'fulfillment', 'fulfilment', 'merchant', 'expedited', 'standard',
-            'amount', 'quantity', 'price', 'unit',
+            "sales",
+            "revenue",
+            "profit",
+            "order",
+            "orders",
+            "customer",
+            "customers",
+            "product",
+            "products",
+            "category",
+            "categories",
+            "region",
+            "state",
+            "states",
+            "month",
+            "quarter",
+            "year",
+            "trend",
+            "growth",
+            "decline",
+            "top",
+            "bottom",
+            "best",
+            "worst",
+            "average",
+            "total",
+            "count",
+            "sum",
+            "compare",
+            "comparison",
+            "shipped",
+            "cancelled",
+            "pending",
+            "b2b",
+            "b2c",
+            "amazon",
+            "sku",
+            "asin",
+            "kurta",
+            "saree",
+            "blouse",
+            "western",
+            "dress",
+            "ethnic",
+            "set",
+            "fulfillment",
+            "fulfilment",
+            "merchant",
+            "expedited",
+            "standard",
+            "amount",
+            "quantity",
+            "price",
+            "unit",
         ]
 
         # Non-English detection (common non-ASCII scripts)
         self._non_english_re = re.compile(
-            r'[\u0900-\u097F]|'  # Devanagari
-            r'[\u0600-\u06FF]|'  # Arabic
-            r'[\u4E00-\u9FFF]|'  # CJK
-            r'[\u3040-\u309F]|'  # Hiragana
-            r'[\uAC00-\uD7AF]',  # Korean
+            r"[\u0900-\u097F]|"  # Devanagari
+            r"[\u0600-\u06FF]|"  # Arabic
+            r"[\u4E00-\u9FFF]|"  # CJK
+            r"[\u3040-\u309F]|"  # Hiragana
+            r"[\uAC00-\uD7AF]",  # Korean
         )
 
     def handle(self, question: str) -> EdgeCaseResult:
@@ -131,6 +167,11 @@ class EdgeCaseHandler:
                 requires_clarification=True,
             )
 
+        if re.fullmatch(
+            r"(hi|hello|hey|thanks?|great|hola|howdy|awesome|perfect|greetings)[!?.]*", question_lower
+        ):
+            return EdgeCaseResult(False, None, None, [], question, False)
+
         # ── Too short ──
         if len(question_lower) < 3:
             return EdgeCaseResult(
@@ -159,7 +200,7 @@ class EdgeCaseHandler:
             return EdgeCaseResult(
                 is_edge_case=True,
                 edge_case_type="single_word",
-                message=f"Could you elaborate? A single word isn't enough for accurate analysis.",
+                message="Could you elaborate? A single word isn't enough for accurate analysis.",
                 suggestions=[
                     suggestion,
                     "Show me total revenue by category",
@@ -167,32 +208,6 @@ class EdgeCaseHandler:
                 ],
                 modified_question=None,
                 requires_clarification=True,
-            )
-
-        # ── Excessively long query (>500 chars) ──
-        if len(question) > 500:
-            truncated = question[:500].rsplit(' ', 1)[0] + "..."
-            logger.warning("Query truncated from %d to 500 chars", len(question))
-            return EdgeCaseResult(
-                is_edge_case=True,
-                edge_case_type="too_long",
-                message="Your question is very long. I've focused on the main part. For best results, keep questions concise.",
-                suggestions=[],
-                modified_question=truncated,
-                requires_clarification=False,
-                metadata={"original_length": len(question)},
-            )
-
-        # ── Repeated punctuation abuse ──
-        if re.search(r'[!?]{4,}|\.{4,}', question):
-            cleaned = re.sub(r'([!?.])\1{2,}', r'\1', question)
-            return EdgeCaseResult(
-                is_edge_case=True,
-                edge_case_type="punctuation_normalized",
-                message=None,
-                suggestions=[],
-                modified_question=cleaned,
-                requires_clarification=False,
             )
 
         # ── Multi-language detection ──
@@ -219,16 +234,6 @@ class EdgeCaseHandler:
         ambiguity = self._check_ambiguity(question_lower)
         if ambiguity:
             return ambiguity
-
-        # ── Typos (with DB-backed correction) ──
-        typo_result = self._check_typos(question)
-        if typo_result:
-            return typo_result
-
-        # ── Entity validation (predict empty results) ──
-        entity_result = self._validate_entities(question)
-        if entity_result:
-            return entity_result
 
         # ── Date range ──
         date_result = self._check_date_range(question_lower)
@@ -272,6 +277,8 @@ class EdgeCaseHandler:
                     requires_clarification=True,
                 )
 
+        if re.search(r"\b(you|your|help|same|those)\b", question):
+            return None
         # Check if any retail keyword is present
         has_retail_context = any(kw in question for kw in self.retail_keywords)
         if not has_retail_context and len(question) > 25:
@@ -293,15 +300,21 @@ class EdgeCaseHandler:
     def _check_ambiguity(self, question: str) -> Optional[EdgeCaseResult]:
         """Check for ambiguous queries that need clarification."""
         ambiguous_patterns = [
-            (r'^(show|get|display|list)(\s+me)?(\s+the)?\s*(data|info|information)?\s*$',
-             "What specific data would you like to see?",
-             ["Total revenue by month", "Top 10 products by sales", "Orders by state"]),
-            (r'^(how much|what)\??\s*$',
-             "Could you specify what metric you're interested in?",
-             ["How much revenue in total?", "What is the average order value?"]),
-            (r'^(compare|comparison)\s*$',
-             "What would you like to compare?",
-             ["Compare B2B vs B2C sales", "Compare revenue by quarter", "Compare top categories"]),
+            (
+                r"^(show|get|display|list)(\s+me)?(\s+the)?\s*(data|info|information)?\s*$",
+                "What specific data would you like to see?",
+                ["Total revenue by month", "Top 10 products by sales", "Orders by state"],
+            ),
+            (
+                r"^(how much|what)\??\s*$",
+                "Could you specify what metric you're interested in?",
+                ["How much revenue in total?", "What is the average order value?"],
+            ),
+            (
+                r"^(compare|comparison)\s*$",
+                "What would you like to compare?",
+                ["Compare B2B vs B2C sales", "Compare revenue by quarter", "Compare top categories"],
+            ),
         ]
 
         for pattern, message, suggestions in ambiguous_patterns:
@@ -317,106 +330,9 @@ class EdgeCaseHandler:
 
         return None
 
-    def _check_typos(self, question: str) -> Optional[EdgeCaseResult]:
-        """Check for typos in known entities with DB-backed vocabulary."""
-        categories = self._get_categories()
-        states = self._get_states()
-
-        words = re.findall(r'\b[A-Za-z]{3,}\b', question)
-        corrections = []
-        modified = question
-
-        common_words = {
-            'the', 'and', 'for', 'with', 'what', 'how', 'show', 'total',
-            'revenue', 'sales', 'orders', 'top', 'best', 'worst', 'from',
-            'compare', 'between', 'give', 'tell', 'display', 'list', 'get',
-            'average', 'count', 'sum', 'which', 'where', 'when', 'many',
-            'much', 'all', 'most', 'least', 'that', 'this', 'category',
-            'state', 'month', 'year', 'quarter', 'profit', 'amount',
-        }
-
-        for word in words:
-            word_lower = word.lower()
-            if word_lower in common_words:
-                continue
-
-            # Check against categories
-            for cat in categories:
-                similarity = SequenceMatcher(None, word_lower, cat.lower()).ratio()
-                if 0.65 < similarity < 1.0:
-                    corrections.append((word, cat, "category"))
-                    modified = modified.replace(word, cat)
-                    break
-
-            # Check against states
-            for state in states:
-                similarity = SequenceMatcher(None, word_lower, state.lower()).ratio()
-                if 0.65 < similarity < 1.0:
-                    corrections.append((word, state, "state"))
-                    modified = modified.replace(word, state)
-                    break
-
-        if corrections:
-            correction_msg = ", ".join([f"'{c[0]}' -> '{c[1]}'" for c in corrections])
-            logger.info("Typo corrections applied: %s", correction_msg)
-            return EdgeCaseResult(
-                is_edge_case=True,
-                edge_case_type="typo_correction",
-                message=f"I corrected some terms: {correction_msg}",
-                suggestions=[],
-                modified_question=modified,
-                requires_clarification=False,
-            )
-
-        return None
-
-    def _validate_entities(self, question: str) -> Optional[EdgeCaseResult]:
-        """
-        Predict empty results by checking if mentioned entities exist in DB.
-        """
-        if not self.data_layer:
-            return None
-
-        categories = self._get_categories()
-        states = self._get_states()
-
-        # Look for quoted entity names or capitalized words
-        quoted = re.findall(r"'([^']+)'|\"([^\"]+)\"", question)
-        mentioned_entities = [q[0] or q[1] for q in quoted]
-
-        # Also check capitalized words (potential entity names)
-        capitalized = re.findall(r'\b([A-Z][a-z]{2,})\b', question)
-        mentioned_entities.extend(capitalized)
-
-        for entity in mentioned_entities:
-            entity_lower = entity.lower()
-
-            # Check if it looks like a category but doesn't exist
-            cat_matches = [c for c in categories if c.lower() == entity_lower]
-            state_matches = [s for s in states if s.lower() == entity_lower]
-
-            if not cat_matches and not state_matches:
-                # Find closest matches to suggest
-                cat_suggestions = self._find_closest(entity_lower, categories, n=3)
-                state_suggestions = self._find_closest(entity_lower, states, n=3)
-
-                all_suggestions = cat_suggestions + state_suggestions
-                if all_suggestions:
-                    return EdgeCaseResult(
-                        is_edge_case=True,
-                        edge_case_type="entity_not_found",
-                        message=f"'{entity}' was not found in the data. Did you mean one of these?",
-                        suggestions=all_suggestions,
-                        modified_question=None,
-                        requires_clarification=True,
-                        metadata={"missing_entity": entity},
-                    )
-
-        return None
-
     def _check_date_range(self, question: str) -> Optional[EdgeCaseResult]:
         """Check if requested date range is available in data."""
-        year_pattern = re.compile(r'\b(20\d{2})\b')
+        year_pattern = re.compile(r"\b(20\d{2})\b")
         years = [int(y) for y in year_pattern.findall(question)]
 
         available_range = self._get_date_range()
@@ -442,8 +358,7 @@ class EdgeCaseHandler:
 
         # future date patterns
         future_patterns = [
-            r'\b(next|upcoming|future|will be|forecast|predict)\b',
-            r'\b(202[6-9]|20[3-9]\d)\b',
+            r"\b(next|upcoming|future|will be|forecast|predict)\b",
         ]
         for pattern in future_patterns:
             if re.search(pattern, question, re.IGNORECASE):
@@ -464,10 +379,19 @@ class EdgeCaseHandler:
 
     def _check_complexity(self, question: str) -> Optional[EdgeCaseResult]:
         """Check for overly complex queries that should be broken down."""
-        conjunction_count = len(re.findall(r'\b(and|or|but|also|as well as|together with)\b', question))
-        metric_keywords = ['revenue', 'profit', 'sales', 'orders', 'quantity', 'average', 'count', 'rate']
+        conjunction_count = len(re.findall(r"\b(and|or|but|also|as well as|together with)\b", question))
+        metric_keywords = [
+            "revenue",
+            "profit",
+            "sales",
+            "orders",
+            "quantity",
+            "average",
+            "count",
+            "rate",
+        ]
         metric_count = sum(1 for m in metric_keywords if m in question)
-        dimension_keywords = ['state', 'category', 'month', 'quarter', 'year', 'product', 'customer']
+        dimension_keywords = ["state", "category", "month", "quarter", "year", "product", "customer"]
         dimension_count = sum(1 for d in dimension_keywords if d in question)
 
         if conjunction_count >= 3 or (metric_count >= 3 and dimension_count >= 2):
@@ -490,81 +414,9 @@ class EdgeCaseHandler:
     # Helpers
     # ──────────────────────────────────────────────
 
-    def _find_closest(self, word: str, candidates: List[str], n: int = 3) -> List[str]:
-        """Find the N closest matches from a list of candidates."""
-        scored = []
-        for candidate in candidates:
-            score = SequenceMatcher(None, word.lower(), candidate.lower()).ratio()
-            if score > 0.4:
-                scored.append((candidate, score))
-
-        scored.sort(key=lambda x: x[1], reverse=True)
-        return [s[0] for s in scored[:n]]
-
-    def _get_categories(self) -> List[str]:
-        """Get categories from data layer or defaults."""
-        if self._categories is not None:
-            return self._categories
-
-        if self.data_layer:
-            try:
-                result = self.data_layer.execute_query(
-                    "SELECT DISTINCT category FROM sales WHERE category IS NOT NULL LIMIT 50"
-                )
-                self._categories = result['category'].tolist()
-                return self._categories
-            except Exception:
-                pass
-
-        self._categories = ['Set', 'Kurta', 'Western Dress', 'Top', 'Ethnic Dress', 'Blouse', 'Saree']
-        return self._categories
-
-    def _get_states(self) -> List[str]:
-        """Get states from data layer or defaults."""
-        if self._states is not None:
-            return self._states
-
-        if self.data_layer:
-            try:
-                result = self.data_layer.execute_query(
-                    "SELECT DISTINCT state FROM sales WHERE state IS NOT NULL LIMIT 50"
-                )
-                self._states = result['state'].tolist()
-                return self._states
-            except Exception:
-                pass
-
-        self._states = ['Maharashtra', 'Karnataka', 'Tamil Nadu', 'Delhi', 'Gujarat',
-                        'Uttar Pradesh', 'West Bengal', 'Telangana', 'Rajasthan', 'Kerala']
-        return self._states
-
-    def _get_date_range(self) -> Optional[Tuple[int, int]]:
-        """Get date range from data layer or defaults."""
-        if self._date_range is not None:
-            return self._date_range
-
-        if self.data_layer:
-            try:
-                result = self.data_layer.execute_query(
-                    "SELECT MIN(year) as min_year, MAX(year) as max_year FROM sales"
-                )
-                if not result.empty:
-                    self._date_range = (int(result['min_year'].iloc[0]),
-                                        int(result['max_year'].iloc[0]))
-                    return self._date_range
-            except Exception:
-                pass
-
-        self._date_range = (2021, 2022)
-        return self._date_range
-
-    def refresh_cache(self):
-        """Refresh cached entity data."""
-        self._categories = None
-        self._states = None
-        self._date_range = None
+    def _get_date_range(self):
+        return self.data_layer.year_range if self.data_layer else None
 
 
-def get_edge_case_handler(data_layer=None) -> EdgeCaseHandler:
-    """Factory function to create edge case handler."""
+def get_edge_case_handler(data_layer=None):
     return EdgeCaseHandler(data_layer)

@@ -1,0 +1,56 @@
+name: Retail checks
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+      - name: Install from the lock file
+        run: |
+          python -m pip install -r requirements-dev.txt
+          python -m pip check
+      - name: Check source and run offline tests
+        run: |
+          ruff check .
+          ruff format --check .
+          python -m pytest -q
+      - name: Validate the bundled sales snapshot
+        run: python test_data_only.py
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate Compose and build the runtime image
+        run: |
+          docker compose config --quiet
+          docker build --tag retail-insights:ci .
+      - name: Check data readiness and server health
+        run: |
+          docker run --rm -v "$PWD/data:/app/data:ro" retail-insights:ci python -c \
+            'from utils.data_layer import DataLayer; assert DataLayer().get_summary_stats()["overall"]["total_orders"] > 0'
+          docker run -d --name retail-ci -p 127.0.0.1:8501:8501 retail-insights:ci
+          trap 'docker rm -f retail-ci' EXIT
+          curl --fail --retry 12 --retry-connrefused --retry-delay 2 http://127.0.0.1:8501/_stcore/health

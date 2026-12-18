@@ -1,37 +1,20 @@
-# Use Python 3.9 slim image
-FROM python:3.9-slim
-
-# Set working directory
+FROM python:3.12-slim
 WORKDIR /app
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
+    STREAMLIT_SERVER_ADDRESS=0.0.0.0 STREAMLIT_SERVER_HEADLESS=true \
+    AUTH_REQUIRED=true
 
-# Install system dependencies
-RUN apt-get update && apt-get install -y \
-    build-essential \
-    curl \
-    && rm -rf /var/lib/apt/lists/*
-
-# Copy requirements first (for better caching)
 COPY requirements.txt .
+RUN python -m pip install --no-cache-dir -r requirements.txt && \
+    python -m pip check && \
+    useradd --create-home --uid 10001 retail && mkdir /app/data
 
-# Install Python dependencies
-RUN pip install --no-cache-dir -r requirements.txt
-
-# Copy application code
-COPY . .
-
-# Create data directory
-RUN mkdir -p data
-
-# Expose Streamlit port
+COPY agents/ agents/
+COPY utils/ utils/
+COPY app.py config.py ./
+COPY .streamlit/config.toml .streamlit/config.toml
+USER retail
 EXPOSE 8501
-
-# Health check
-HEALTHCHECK CMD curl --fail http://localhost:8501/_stcore/health || exit 1
-
-# Set environment variables
-ENV PYTHONUNBUFFERED=1
-ENV STREAMLIT_SERVER_PORT=8501
-ENV STREAMLIT_SERVER_ADDRESS=0.0.0.0
-
-# Run the application
-CMD ["streamlit", "run", "app.py", "--server.port=8501", "--server.address=0.0.0.0"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health',timeout=3).close()"]
+CMD ["python", "-m", "streamlit", "run", "app.py", "--server.port=8501"]
