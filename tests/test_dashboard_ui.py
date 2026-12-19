@@ -75,3 +75,34 @@ def test_openrouter_missing_model_does_not_call_provider(monkeypatch):
         with pytest.raises(ValueError, match="OPENROUTER_MODEL"):
             llm_utils.get_llm()
         client.assert_not_called()
+
+
+def test_offline_answers_and_recovery(scenario):
+    with patch("agents.orchestrator.get_orchestrator", side_effect=RuntimeError("private-detail")):
+        app = AppTest.from_file(APP, default_timeout=30).run()
+        app.sidebar.radio[0].set_value("AI Assistant").run()
+        assert not app.exception
+        assert "private-detail" not in str(app)
+        assert any("₹300.00" in t.value for t in app.text)
+        next(w for w in app.radio if w.label == "Question").set_value("Leading states").run()
+        assert any("KARNATAKA" in t.value for t in app.text)
+        next(w for w in app.radio if w.label == "Question").set_value("Cancellations").run()
+        assert any("0 of 2" in t.value for t in app.text)
+    next(w for w in app.button if w.label == "Retry connection").click().run()
+    assert not app.exception and app.chat_input
+    assert "assistant_issue" not in app.session_state
+
+
+@pytest.mark.parametrize(
+    "key,model",
+    [
+        ("YOUR_ACTUAL_API_KEY", "test/model"),
+        ("test-only", "  "),
+        ("test-only", "YOUR_SELECTED_MODEL_ID"),
+    ],
+)
+def test_reject_placeholder_config(monkeypatch, key, model):
+    secrets = {"LLM_PROVIDER": "openrouter", "OPENROUTER_API_KEY": key, "OPENROUTER_MODEL": model}
+    monkeypatch.setattr(llm_utils, "get_secret", secrets.get)
+    with pytest.raises(llm_utils.ProviderConfigurationError):
+        llm_utils.get_llm()

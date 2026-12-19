@@ -1,5 +1,6 @@
 """Session-scoped retail analytics and chat."""
 
+import logging
 from datetime import datetime
 from pathlib import Path
 
@@ -11,7 +12,7 @@ from config import get_secret, settings
 from utils.access import Access, authorize
 from utils.dashboard_ui import apply_theme, render_overview
 from utils.data_layer import REQUIRED, get_data_layer, read_upload, revenue_note
-from utils.llm_utils import configured_provider
+from utils.llm_utils import ProviderConfigurationError, configured_provider
 
 # ============================================================================
 # PAGE CONFIGURATION
@@ -66,8 +67,16 @@ def init_session(access):
         st.session_state.orchestrator = None
         try:
             st.session_state.orchestrator = get_orchestrator(data_layer=data)
-        except Exception:
-            pass  # The assistant page explains missing provider configuration safely.
+            st.session_state.pop("assistant_issue", None)
+        except ProviderConfigurationError as exc:
+            st.session_state.assistant_issue = {
+                "Unsupported model provider.": "Check LLM_PROVIDER in Streamlit Secrets.",
+                "The selected model provider requires a server-side key.": "The server needs a provider API key. For OpenRouter, set OPENROUTER_API_KEY in Streamlit Secrets.",
+                "Set OPENROUTER_MODEL to the approved model identifier.": "Set OPENROUTER_MODEL in Streamlit Secrets.",
+            }.get(str(exc), "Check the server model settings.")
+        except Exception as exc:
+            logging.getLogger(__name__).error("Assistant startup failed (%s)", type(exc).__name__)
+            st.session_state.assistant_issue = "Assistant startup failed. Check the server logs."
     st.session_state.setdefault(
         "messages",
         [
@@ -95,11 +104,39 @@ def render_ai_chat():
         return
     if not orch:
         with st.container(border=True):
-            st.subheader("Assistant is offline")
+            st.subheader("AI chat is offline")
             st.write(
-                "The dashboard and reports remain available. An administrator can enable chat using Streamlit Secrets."
+                st.session_state.get("assistant_issue", "Retry to check the server model settings.")
             )
-            st.caption("For security, the application never asks visitors to submit an API key.")
+            st.caption("Never paste a key into chat. Only the app administrator should configure it.")
+            if st.button("Retry connection"):
+                del st.session_state["orchestrator"]
+                st.rerun()
+        st.subheader("Quick answers")
+        st.caption(
+            "Calculated directly from the full sales snapshot. No model or attached reports are used."
+        )
+        choice = st.radio(
+            "Question", ["Total revenue", "Leading states", "Cancellations"], horizontal=True
+        )
+        stats = st.session_state.data_layer.get_summary_stats()
+        totals = stats["overall"]
+        with st.chat_message("assistant"):
+            if choice == "Total revenue":
+                st.text(
+                    f"Reported revenue was ₹{totals['total_revenue']:,.2f} for {totals['date_range']}."
+                )
+            elif choice == "Leading states":
+                for row in stats["top_states"][:5]:
+                    st.text(f"{row['state']} · ₹{row['revenue']:,.2f}")
+            else:
+                count = totals["cancelled_orders"]
+                orders = totals["total_orders"]
+                st.text(
+                    f"{count:,} of {orders:,} distinct orders had cancellations ({count / orders:.1%})."
+                    if orders
+                    else "No orders in this snapshot."
+                )
         return
     st.caption(
         "The selected provider receives your question, aggregate results and any attached report. "
