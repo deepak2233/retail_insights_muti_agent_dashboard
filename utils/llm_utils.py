@@ -3,6 +3,10 @@
 from config import get_secret, settings
 
 
+class ProviderConfigurationError(ValueError):
+    """Only fixed, non-sensitive diagnostic codes may be shown to visitors."""
+
+
 def configured_provider():
     explicit = get_secret("LLM_PROVIDER")
     if explicit:
@@ -14,9 +18,12 @@ def configured_provider():
 
 def get_llm(temperature=None, model=None):
     provider = configured_provider()
+    if provider not in {"google", "openrouter", "openai", "groq"}:
+        raise ProviderConfigurationError("Unsupported model provider.")
     key = get_secret(f"{provider.upper()}_API_KEY")
-    if not isinstance(key, str) or not key.strip() or key.startswith(("your_", "replace-with-")):
-        raise ValueError("The selected model provider requires a server-side key.")
+    key = key.strip() if isinstance(key, str) else ""
+    if not key or key.lower().startswith(("your_", "replace-with-")):
+        raise ProviderConfigurationError("The selected model provider requires a server-side key.")
     options = {
         "temperature": settings.temperature if temperature is None else temperature,
         "max_tokens": settings.max_tokens,
@@ -35,8 +42,9 @@ def get_llm(temperature=None, model=None):
         from langchain_openai import ChatOpenAI
 
         name = model or get_secret("OPENROUTER_MODEL")
-        if not name or name == "publisher/model-id":
-            raise ValueError("Set OPENROUTER_MODEL to the approved model identifier.")
+        name = name.strip() if isinstance(name, str) else ""
+        if not name or name in {"publisher/model-id", "YOUR_SELECTED_MODEL_ID"}:
+            raise ProviderConfigurationError("Set OPENROUTER_MODEL to the approved model identifier.")
         return ChatOpenAI(
             model=name,
             api_key=key,
