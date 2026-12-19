@@ -24,6 +24,7 @@ def test_no_context_from_another_streamlit_session(scenario):
 
     def session():
         app = AppTest.from_file(str(ROOT / "app.py"), default_timeout=30).run()
+        app.radio[0].set_value("AI Assistant").run()
         assert not app.exception and app.chat_input
         return app
 

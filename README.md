@@ -24,7 +24,7 @@ python -m streamlit run app.py --server.address 127.0.0.1
 
 On Windows, create the environment with `py -3.12 -m venv .venv` and activate it with `.\.venv\Scripts\Activate.ps1`. For Docker, run `docker compose up --build` from the repository root.
 
-Open [localhost:8501](http://localhost:8501). Choose **Analytics** to explore the snapshot, then **Reports** to download a summary. Compare the order count and revenue with the command-line check.
+Open [localhost:8501](http://localhost:8501). The **Analytics** landing page has date, category and region filters, responsive charts and reporting tables. Filters apply to the overview only. Choose **AI Assistant** for full-snapshot questions or **Reports** to download a full-snapshot summary. Compare the order count and revenue with the command-line check.
 
 ### Enable chat
 

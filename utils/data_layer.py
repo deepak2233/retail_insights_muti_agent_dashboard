@@ -208,28 +208,65 @@ class DataLayer:
                 "SELECT * EXCLUDE (order_id) FROM sales LIMIT ?", [max(0, min(500, int(limit)))]
             ).fetchdf()
 
-    def get_summary_stats(self):
-        """Dashboard totals and ratios use distinct orders, including multi-line orders."""
+    def dashboard_filter_options(self):
+        """Enumerate dimensions from the active session snapshot."""
         with self._lock:
-            if self._stats is not None:
+            dates = self.conn.execute("SELECT MIN(date), MAX(date) FROM sales").fetchone()
+            return {
+                "dates": [d.date().isoformat() for d in dates],
+                "categories": [
+                    row[0]
+                    for row in self.conn.execute(
+                        "SELECT DISTINCT category FROM sales ORDER BY category"
+                    ).fetchall()
+                ],
+                "states": [
+                    row[0]
+                    for row in self.conn.execute(
+                        "SELECT DISTINCT state FROM sales ORDER BY state"
+                    ).fetchall()
+                ],
+            }
+
+    def get_summary_stats(self, *, start_date=None, end_date=None, category=None, state=None):
+        """Dashboard totals and ratios use distinct orders, including multi-line orders."""
+        clauses, params = [], []
+        for predicate, value in (
+            ("CAST(date AS DATE) >= ?", start_date),
+            ("CAST(date AS DATE) <= ?", end_date),
+            ("category = ?", category),
+            ("state = ?", state),
+        ):
+            if value is not None:
+                clauses.append(predicate)
+                params.append(value)
+        scope = " WHERE " + " AND ".join(clauses) if clauses else ""
+        with self._lock:
+            if not scope and self._stats is not None:
                 return self._stats
             if not self.version:
                 return {}
-            row = self.conn.execute("""
+            row = self.conn.execute(
+                """
                 SELECT COUNT(DISTINCT order_id), SUM(revenue), SUM(estimated_profit),
                        SUM(amount) / COUNT(DISTINCT order_id), MIN(date), MAX(date),
                        COUNT(DISTINCT CASE WHEN is_cancelled THEN order_id END), COUNT(*),
                        COUNT(*) FILTER (WHERE status ILIKE '%returned%'),
                        COALESCE(SUM(revenue) FILTER (WHERE status ILIKE '%returned%'), 0)
                 FROM sales
-            """).fetchone()
+            """
+                + scope,
+                params,
+            ).fetchone()
             stats = {
                 "overall": {
                     "total_orders": row[0],
-                    "total_revenue": round(row[1], 2),
-                    "total_profit": round(row[2], 2),
-                    "avg_order_value": round(row[3], 2),
-                    "date_range": f"{row[4]:%Y-%m-%d} to {row[5]:%Y-%m-%d}",
+                    "total_revenue": round(row[1] or 0, 2),
+                    "total_profit": round(row[2] or 0, 2),
+                    "avg_order_value": round(row[3] or 0, 2),
+                    "date_range": f"{row[4]:%Y-%m-%d} to {row[5]:%Y-%m-%d}"
+                    if row[4]
+                    else "No matching dates",
                     "cancelled_orders": row[6],
                     "rows": row[7],
                     "returned_lines": row[8],
@@ -251,8 +288,13 @@ class DataLayer:
                                      FROM sales GROUP BY method""",
             }
             for key, sql in queries.items():
-                stats[key] = self.conn.execute(sql).fetchdf().to_dict("records")
-            self._stats = stats
+                stats[key] = (
+                    self.conn.execute(sql.replace("FROM sales", "FROM sales" + scope), params)
+                    .fetchdf()
+                    .to_dict("records")
+                )
+            if not scope:
+                self._stats = stats
             return stats
 
     def get_schema_context(self):
