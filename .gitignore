@@ -41,3 +41,12 @@ screenshots/
 # Misc
 .DS_Store
 Thumbs.db
+
+.streamlit/secrets.toml
+.pytest_cache/
+.ruff_cache/
+.coverage
+data/uploaded_data*
+data/sales_data.csv
+.env.*
+!.env.example

@@ -1,52 +1,49 @@
-"""
-Agent Orchestrator — Production-grade LangGraph pipeline
-with query preprocessing, response caching, circuit breaker,
-structured logging, per-node timing, and graceful degradation.
-"""
-from typing import Dict, Any, Optional
-import time
-import logging
+"""Session-owned LangGraph workflow for aggregate sales questions."""
 
-from langgraph.graph import StateGraph, END
-from agents.query_agent import QueryResolutionAgent, AgentState
+import hashlib
+import logging
+import re
+import time
+from collections import defaultdict, deque
+from threading import RLock
+
+from langchain_core.exceptions import OutputParserException
+from langgraph.graph import END, StateGraph
+
 from agents.extraction_agent import DataExtractionAgent
-from agents.validation_agent import ValidationAgent
+from agents.query_agent import AgentState, QueryResolutionAgent
 from agents.response_agent import ResponseAgent
 from agents.router_agent import RouterAgent
-
-# Enhancement modules — imported with graceful fallback
-from utils.memory import get_memory, ConversationMemory
-from utils.edge_cases import get_edge_case_handler, EdgeCaseHandler
-from utils.hallucination_prevention import FactExtractor, GroundedResponseGenerator
-from utils.evaluation import get_evaluation_framework, EvaluationFramework
+from agents.validation_agent import ValidationAgent
+from config import settings
+from utils.data_layer import revenue_note
+from utils.edge_cases import EdgeCaseHandler
+from utils.evaluation import EvaluationFramework
+from utils.hallucination_prevention import FactExtractor
+from utils.memory import ConversationMemory
+from utils.query_preprocessor import QueryPreprocessor
+from utils.sql_policy import QueryPolicyError
 
 logger = logging.getLogger(__name__)
+FOLLOW_UP = re.compile(
+    r"\b(it|that|those|them|these|same|again|instead|also|previous|earlier|more details)\b|^(and|what about|how about|now|just)\b",
+    re.I,
+)
 
-
-# ────────────────────────────────────────────────
-# Circuit Breaker
-# ────────────────────────────────────────────────
 
 class CircuitBreaker:
-    """
-    Simple circuit breaker for LLM calls.
-    After `threshold` consecutive failures the circuit "opens" and
-    all calls are fast-failed for `cooldown_seconds`.
-    """
-
-    def __init__(self, threshold: int = 3, cooldown_seconds: int = 60):
+    def __init__(self, threshold=3, cooldown_seconds=60):
         self.threshold = threshold
         self.cooldown_seconds = cooldown_seconds
         self._consecutive_failures = 0
-        self._open_since: Optional[float] = None
+        self._open_since = None
 
     @property
-    def is_open(self) -> bool:
+    def is_open(self):
         if self._open_since is None:
             return False
-        if time.time() - self._open_since >= self.cooldown_seconds:
-            # half-open → allow one attempt
-            self._reset()
+        if time.monotonic() - self._open_since >= self.cooldown_seconds:
+            self.record_success()
             return False
         return True
 
@@ -57,834 +54,368 @@ class CircuitBreaker:
     def record_failure(self):
         self._consecutive_failures += 1
         if self._consecutive_failures >= self.threshold:
-            self._open_since = time.time()
-            logger.warning(
-                "Circuit breaker OPEN after %d consecutive failures — "
-                "bypassing LLM for %ds",
-                self.threshold, self.cooldown_seconds,
-            )
+            self._open_since = time.monotonic()
 
-    def _reset(self):
-        self._consecutive_failures = 0
-        self._open_since = None
-        logger.info("Circuit breaker reset (cooldown elapsed)")
-
-
-# ────────────────────────────────────────────────
-# Orchestrator
-# ────────────────────────────────────────────────
 
 class AgentOrchestrator:
-    """
-    Production-grade orchestrator with:
-    - Query preprocessor as first pipeline step
-    - Response cache check (skip SQL on cache hit)
-    - Topic-shift handling via memory
-    - Circuit breaker for resilient LLM calls
-    - Structured logging (logging module, no print())
-    - Per-node timing instrumentation
-    - Graceful degradation for optional modules
-    - Pipeline flag tracking for UI visibility
-    """
+    """Own one workflow per user session. One graph turn at a time per instance."""
 
-    def __init__(self, enable_memory: bool = True, enable_evaluation: bool = True):
-        # Core agents
+    def __init__(self, enable_memory=True, enable_evaluation=True, data_layer=None):
         self.query_agent = QueryResolutionAgent()
-        self.extraction_agent = DataExtractionAgent()
-        self.validation_agent = ValidationAgent()
         self.response_agent = ResponseAgent()
         self.router_agent = RouterAgent()
-
-        # Enhancement modules (with graceful degradation)
-        self.memory: Optional[ConversationMemory] = self._safe_init(
-            "memory", lambda: get_memory() if enable_memory else None
-        )
-        self.edge_case_handler: Optional[EdgeCaseHandler] = self._safe_init(
-            "edge_cases", get_edge_case_handler
-        )
-        self.fact_extractor = self._safe_init("fact_extractor", FactExtractor)
-        self.grounded_generator = self._safe_init(
-            "grounded_generator", GroundedResponseGenerator
-        )
-        self.evaluation: Optional[EvaluationFramework] = self._safe_init(
-            "evaluation",
-            lambda: get_evaluation_framework() if enable_evaluation else None,
-        )
-
-        # Preprocessor (new)
-        self.preprocessor = self._safe_init(
-            "query_preprocessor", self._init_preprocessor
-        )
-
-        # Circuit breaker
-        self.circuit_breaker = CircuitBreaker(threshold=3, cooldown_seconds=60)
-
-        # Configuration
-        self.enable_memory = enable_memory
-        self.enable_evaluation = enable_evaluation
+        self.extraction_agent = DataExtractionAgent(data_layer)
+        self.data_layer = self.extraction_agent.data_layer
+        self.query_agent.set_data_layer(self.data_layer)
+        self.validation_agent = ValidationAgent()
+        self.memory = ConversationMemory() if enable_memory else None
+        self.evaluation = EvaluationFramework() if enable_evaluation else None
+        self.edge_case_handler = EdgeCaseHandler(self.data_layer)
+        self.preprocessor = QueryPreprocessor(self.data_layer)
+        self.fact_extractor = FactExtractor()
+        self.circuit_breaker = CircuitBreaker()
+        self.max_retries = 2  # one initial attempt plus at most two corrections
         self.retry_on_error = True
-        self.max_retries = 3
-
-        # Per-node timing accumulator (surfaced in evaluation dashboard)
-        self._node_timings: Dict[str, list] = {}
-
-        # Pipeline flags — reset per query, surfaced in UI
-        self._pipeline_flags: Dict[str, Any] = {}
-
-        # Build the graph
+        self._lock = RLock()
+        self._scope = None
+        self._node_timings = defaultdict(lambda: deque(maxlen=200))
+        self._pipeline_flags = {}
         self.graph = self._build_graph()
 
-    # ──────────────────────────────────────────
-    # Helpers
-    # ──────────────────────────────────────────
+    def _instrument(self, name, fn):
+        def measured(state: AgentState):
+            start = time.monotonic()
+            try:
+                return fn(state)
+            finally:
+                elapsed = (time.monotonic() - start) * 1000
+                self._node_timings[name].append(elapsed)
+                self._elapsed[name + "_ms"] += elapsed
+
+        return measured
+
+    def _build_graph(self):
+        graph = StateGraph(AgentState)
+        nodes = {
+            "preprocess": self._preprocess_node,
+            "route_intent": self._route_intent_node,
+            "resolve_query": self._resolve_query_node,
+            "extract_data": self._extract_data_node,
+            "validate": self.validation_agent.validate,
+            "extract_facts": self._extract_facts_node,
+            "generate_response": self._generate_response_node,
+            "postprocess": self._postprocess_node,
+            "handle_error": self._handle_error_node,
+            "handle_edge_case": lambda state: {"final_answer": state["final_answer"]},
+        }
+        for name, fn in nodes.items():
+            graph.add_node(name, self._instrument(name, fn))
+        graph.set_entry_point("preprocess")
+        graph.add_conditional_edges(
+            "preprocess", self._after_preprocess, ["handle_edge_case", "route_intent", "postprocess"]
+        )
+        graph.add_conditional_edges(
+            "route_intent",
+            lambda s: "resolve_query" if s["intent"] == "analytics" else "postprocess",
+            ["resolve_query", "postprocess"],
+        )
+        graph.add_conditional_edges(
+            "resolve_query", self._after_query, ["handle_error", "resolve_query", "extract_data"]
+        )
+        graph.add_conditional_edges(
+            "extract_data", self._after_extraction, ["handle_error", "resolve_query", "validate"]
+        )
+        graph.add_conditional_edges(
+            "validate",
+            lambda s: "extract_facts" if s["validation_passed"] else "handle_error",
+            ["extract_facts", "handle_error"],
+        )
+        graph.add_edge("extract_facts", "generate_response")
+        graph.add_edge("generate_response", "postprocess")
+        for name in ("postprocess", "handle_error", "handle_edge_case"):
+            graph.add_edge(name, END)
+        return graph.compile()
+
+    def _stop(self, reason, message):
+        self._pipeline_flags.update(guardrail_blocked=True, guardrail_type=reason, intent=reason)
+        return {"edge_case_handled": True, "final_answer": message, "intent": reason}
+
+    def _preprocess_node(self, state):
+        raw = state["question"].strip()
+        if len(raw) > self.preprocessor.MAX_QUERY_LENGTH:
+            return self._stop("too_long", "Please limit the question to 500 characters.")
+        if len(state.get("report_content") or "") > settings.max_context_length:
+            return self._stop("report_limit", "Please shorten the attached report.")
+        result = self.preprocessor.preprocess(raw)
+        if result.flags.get("injection_blocked"):
+            return self._stop(
+                "injection", "Please ask a retail analytics question without instructions or SQL."
+            )
+        question = result.normalized
+        self._pipeline_flags.update(normalized_query=question, spell_corrected=bool(result.corrections))
+        edge = self.edge_case_handler.handle(question)
+        if edge.is_edge_case and edge.requires_clarification:
+            return self._stop(
+                edge.edge_case_type,
+                edge.message + "\n\n" + "\n".join(f"* {example}" for example in edge.suggestions[:3]),
+            )
+        # The session owns its cache. Reuse only the exact immediately preceding
+        # standalone question, never an ambiguous follow-up or a reordered filter.
+        follow_up = bool(FOLLOW_UP.search(raw))
+        key = None if follow_up else raw
+        context = None
+        if self.memory:
+            if key and self.memory.is_duplicate(key):
+                cached = self.memory.get_cached_response(key)
+                if cached:
+                    self._pipeline_flags.update(
+                        cache_hit=True, duplicate_detected=True, intent="analytics"
+                    )
+                    return {**cached, "_cache_hit": True, "intent": "analytics"}
+            if follow_up and self.memory.short_term:
+                context = self.memory.get_recent_context(n_turns=3)
+                self._pipeline_flags["entity_context_used"] = True
+        return {"question": question, "conversation_context": context, "_cache_key": key}
 
     @staticmethod
-    def _safe_init(name: str, factory):
-        """Initialise a module; return None on failure."""
+    def _after_preprocess(state):
+        if state.get("edge_case_handled"):
+            return "handle_edge_case"
+        return "postprocess" if state.get("_cache_hit") else "route_intent"
+
+    def _route_intent_node(self, state):
+        decision = self.router_agent.classify(
+            state["question"], state.get("report_content"), self.memory
+        )
+        intent = decision["intent"]
+        self._pipeline_flags.update(intent=intent, confidence=decision.get("confidence", 0.0))
+        return {"intent": intent, "final_answer": decision.get("response_if_not_analytics", "")}
+
+    def _resolve_query_node(self, state):
+        if self.circuit_breaker.is_open or time.monotonic() >= state["_deadline"]:
+            self._pipeline_flags["circuit_breaker_open"] = self.circuit_breaker.is_open
+            return {
+                "query_intent": None,
+                "error": "Query planning is unavailable. Please try again later.",
+                "_retryable": False,
+            }
+        self._pipeline_flags["attempts"] += 1
         try:
-            return factory()
+            proposal = self.query_agent.resolve_query(
+                state["question"],
+                context=state.get("conversation_context"),
+                error_history=state["_error_history"],
+            )
+        except (QueryPolicyError, OutputParserException) as exc:
+            message = str(exc) if isinstance(exc, QueryPolicyError) else "Invalid structured response."
+            return self._correct(state, message)
         except Exception as exc:
-            logger.warning("Optional module '%s' failed to initialise: %s", name, exc)
-            return None
+            logger.warning("Query provider unavailable (%s)", type(exc).__name__)
+            self.circuit_breaker.record_failure()
+            return {
+                "query_intent": None,
+                "error": "The model could not plan this query. Please try again later.",
+                "_retryable": False,
+            }
+        self.circuit_breaker.record_success()
+        return {"query_intent": proposal, "error": None, "_retryable": False}
 
     @staticmethod
-    def _init_preprocessor():
-        from utils.query_preprocessor import get_preprocessor
-        return get_preprocessor()
+    def _correct(state, error):
+        return {
+            "query_intent": None,
+            "query_result": None,
+            "error": error,
+            "_retryable": True,
+            "_retry_count": state["_retry_count"] + 1,
+            "_error_history": [*state["_error_history"], error],
+        }
 
-    def _timed(self, node_name: str, func, *args, **kwargs):
-        """Execute *func* and record wall-clock time under *node_name*."""
-        t0 = time.time()
-        result = func(*args, **kwargs)
-        elapsed_ms = (time.time() - t0) * 1000
-        self._node_timings.setdefault(node_name, []).append(elapsed_ms)
-        logger.info("[%s] completed in %.1f ms", node_name, elapsed_ms)
+    def _failure_route(self, state):
+        if (
+            self.retry_on_error
+            and state["_retryable"]
+            and state["_retry_count"] <= self.max_retries
+            and time.monotonic() < state["_deadline"]
+        ):
+            return "resolve_query"
+        return "handle_error"
+
+    def _after_query(self, state):
+        return self._failure_route(state) if state["error"] else "extract_data"
+
+    def _extract_data_node(self, state):
+        result = self.extraction_agent.extract_data(state)
+        if result.get("error"):
+            return self._correct(state, result["error"])
         return result
 
-    # ──────────────────────────────────────────
-    # Graph Construction
-    # ──────────────────────────────────────────
+    def _after_extraction(self, state):
+        return self._failure_route(state) if state["error"] else "validate"
 
-    def _build_graph(self) -> StateGraph:
-        """Build the enhanced agent workflow graph."""
+    def _extract_facts_node(self, state):
+        return {
+            "facts": self.fact_extractor.extract_facts(
+                state["query_result"]["dataframe"], state["query_intent"]
+            )
+        }
 
-        workflow = StateGraph(AgentState)
+    def _generate_response_node(self, state):
+        result = self.response_agent.generate_response(state)
+        self._pipeline_flags["grounding_fallback"] = result.get("_grounding_fallback", False)
+        return result
 
-        # Nodes
-        workflow.add_node("preprocess", self._preprocess_node)
-        workflow.add_node("route_intent", self._route_intent_node)
-        workflow.add_node("resolve_query", self._resolve_query_node)
-        workflow.add_node("extract_data", self._extract_data_node)
-        workflow.add_node("validate", self._validate_node)
-        workflow.add_node("extract_facts", self._extract_facts_node)
-        workflow.add_node("generate_response", self._generate_response_node)
-        workflow.add_node("postprocess", self._postprocess_node)
-        workflow.add_node("handle_error", self._handle_error_node)
-        workflow.add_node("handle_edge_case", self._handle_edge_case_node)
+    def _postprocess_node(self, state):
+        if state.get("_cache_hit"):
+            return {"final_answer": state["final_answer"]}
+        answer = state["final_answer"]
+        proposal = state.get("query_intent")
+        if self.memory and answer:
+            self.memory.add_turn(
+                state["original_question"],
+                answer,
+                sql=proposal.sql_query if proposal else None,
+                entities=proposal.entities if proposal else {},
+                intent=state["intent"],
+            )
+            if proposal and state.get("_cache_key") and not state.get("_grounding_fallback"):
+                self.memory.response_cache.put(
+                    state["_cache_key"],
+                    {
+                        "final_answer": answer,
+                        "chart_data": state.get("chart_data"),
+                        "query_intent": proposal,
+                    },
+                )
+        if self.evaluation and proposal and state.get("query_result"):
+            try:
+                self.evaluation.evaluate_response(
+                    state["original_question"],
+                    proposal.sql_query,
+                    state["query_result"]["dataframe"],
+                    answer,
+                    state.get("facts", []),
+                )
+            except Exception as exc:
+                logger.warning("Evaluation failed (%s)", type(exc).__name__)
+        return {"final_answer": answer}
 
-        # Entry
-        workflow.set_entry_point("preprocess")
+    def _handle_error_node(self, state):
+        if self.memory:
+            self.memory.record_error()
+        return {
+            "final_answer": "I could not verify an answer. "
+            + (state.get("error") or "Try narrowing the question."),
+            "query_intent": None,
+        }
 
-        # Edges
-        workflow.add_conditional_edges(
-            "preprocess",
-            self._route_after_preprocess,
-            {
-                "resolve": "route_intent",
-                "edge_case": "handle_edge_case",
-                "cached": "postprocess",
-            },
-        )
+    def process_query(self, question, report_content=None):
+        return self.process_query_with_metadata(question, report_content)["answer"]
 
-        workflow.add_conditional_edges(
-            "route_intent",
-            self._route_based_on_intent,
-            {
-                "analytics": "resolve_query",
-                "direct_response": "postprocess",
-            },
-        )
-
-        workflow.add_edge("resolve_query", "extract_data")
-
-        workflow.add_conditional_edges(
-            "extract_data",
-            self._should_validate,
-            {
-                "validate": "validate",
-                "retry": "resolve_query",
-                "error": "handle_error",
-            },
-        )
-
-        workflow.add_conditional_edges(
-            "validate",
-            self._should_extract_facts,
-            {
-                "extract_facts": "extract_facts",
-                "error": "handle_error",
-            },
-        )
-
-        workflow.add_edge("extract_facts", "generate_response")
-        workflow.add_edge("generate_response", "postprocess")
-
-        # Terminal edges
-        workflow.add_edge("postprocess", END)
-        workflow.add_edge("handle_error", END)
-        workflow.add_edge("handle_edge_case", END)
-
-        return workflow.compile()
-
-    # ──────────────────────────────────────────
-    # Pipeline Nodes
-    # ──────────────────────────────────────────
-
-    def _preprocess_node(self, state: AgentState) -> Dict[str, Any]:
-        """
-        Node 0 — Preprocessing pipeline:
-        1. Query preprocessor (spell-correct, normalize, synonyms, sanitize)
-        2. Reference resolution from memory
-        3. Cache check (skip full pipeline on hit)
-        4. Edge-case detection
-        """
-        def _inner(state):
-            question = state["question"]
-            original_question = question
-            logger.info("Preprocessing: %s", question[:120])
-
-            # Reset pipeline flags for this query
+    def process_query_with_metadata(self, question, report_content=None):
+        with self._lock:
+            start = time.monotonic()
+            self._elapsed = defaultdict(float)
             self._pipeline_flags = {
                 "cache_hit": False,
-                "spell_corrected": False,
-                "original_query": original_question,
-                "normalized_query": question,
+                "attempts": 0,
+                "original_query": question,
                 "guardrail_blocked": False,
-                "guardrail_type": None,
-                "topic_shift": False,
-                "duplicate_detected": False,
-                "circuit_breaker_open": False,
-                "intent": "analytics",
                 "confidence": 0.0,
-                "entity_context_used": False,
             }
-
-            # ── 1. Query preprocessor ──
-            if self.preprocessor:
-                try:
-                    preprocess_result = self.preprocessor.preprocess(question)
-                    if preprocess_result.was_modified:
-                        logger.info(
-                            "Preprocessor modified query: %s → %s",
-                            question[:60], preprocess_result.normalized[:60],
-                        )
-                        self._pipeline_flags["spell_corrected"] = True
-                    question = preprocess_result.normalized
-                    self._pipeline_flags["normalized_query"] = question
-
-                    # Check injection flag from preprocessor
-                    if preprocess_result.flags.get("injection_detected"):
-                        logger.warning("Injection blocked by preprocessor")
-                        self._pipeline_flags["guardrail_blocked"] = True
-                        self._pipeline_flags["guardrail_type"] = "injection"
-                        return {
-                            **state,
-                            "edge_case_handled": True,
-                            "final_answer": (
-                                "I'm your Retail Insights Assistant, focused on "
-                                "helping you analyze sales data. How can I help "
-                                "with your retail analytics?"
-                            ),
-                            "error": None,
-                        }
-                except Exception as exc:
-                    logger.warning("Preprocessor failed (non-fatal): %s", exc)
-
-            # ── 2. Memory-based reference resolution ──
-            context = None
-            if self.memory:
-                try:
-                    context = self.memory.get_recent_context(n_turns=3)
-                    resolved = self.memory.resolve_reference(question)
-                    if resolved != question:
-                        logger.info("Resolved reference: %s", resolved[:80])
-                        question = resolved
-                except Exception as exc:
-                    logger.warning("Memory context retrieval failed: %s", exc)
-
-            # ── 3. Cache check ──
-            if self.memory:
-                try:
-                    cached = self.memory.get_cached_response(question)
-                    if cached:
-                        logger.info("Cache HIT — skipping full pipeline")
-                        self._pipeline_flags["cache_hit"] = True
-                        return {
-                            **state,
-                            "question": question,
-                            "conversation_context": context,
-                            "edge_case_handled": False,
-                            "final_answer": cached.get("answer", ""),
-                            "_cache_hit": True,
-                            "report_content": state.get("report_content"),
-                        }
-                except Exception as exc:
-                    logger.warning("Cache lookup failed: %s", exc)
-
-            # ── 4. Edge-case detection ──
-            if self.edge_case_handler:
-                try:
-                    edge_result = self.edge_case_handler.handle(question)
-                    if edge_result.is_edge_case:
-                        logger.info("Edge case: %s", edge_result.edge_case_type)
-                        if edge_result.requires_clarification:
-                            self._pipeline_flags["guardrail_blocked"] = True
-                            self._pipeline_flags["guardrail_type"] = edge_result.edge_case_type
-                            return {
-                                **state,
-                                "edge_case_handled": True,
-                                "final_answer": self._format_edge_case_response(edge_result),
-                                "error": None,
-                            }
-                        if edge_result.modified_question:
-                            question = edge_result.modified_question
-                except Exception as exc:
-                    logger.warning("Edge-case handler failed: %s", exc)
-
-            return {
-                **state,
-                "question": question,
-                "conversation_context": context,
-                "edge_case_handled": False,
-                "report_content": state.get("report_content"),
-            }
-
-        return self._timed("preprocess", _inner, state)
-
-    def _route_intent_node(self, state: AgentState) -> Dict[str, Any]:
-        """Node 1 — Intent classification with duplicate detection."""
-        def _inner(state):
-            question = state["question"]
-            logger.info("Agent 0: Intent Routing — %s", question[:80])
-
-            # Duplicate detection
-            if self.memory and self.memory.is_duplicate(question):
-                logger.info("Duplicate query — reusing previous answer")
-                self._pipeline_flags["duplicate_detected"] = True
-                self._pipeline_flags["intent"] = "duplicate"
-                last_turn = self.memory.short_term[-1]
-                return {
-                    **state,
-                    "intent": "duplicate",
-                    "final_answer": last_turn["answer"],
-                }
-
-            # Classify via router (pass memory for topic-shift awareness)
-            result = self.router_agent.classify(
-                question,
-                report_content=state.get("report_content"),
-                memory=self.memory,
-            )
-
-            intent = result.get("intent", "analytics")
-            confidence = result.get("confidence", 0.0)
-            logger.info(
-                "Intent: %s  confidence: %.2f  reasoning: %s",
-                intent, confidence, result.get("reasoning", "")[:80],
-            )
-
-            # Update pipeline flags
-            self._pipeline_flags["intent"] = intent
-            self._pipeline_flags["confidence"] = confidence
-            if result.get("topic_shift"):
-                self._pipeline_flags["topic_shift"] = True
-            if intent != "analytics":
-                self._pipeline_flags["guardrail_blocked"] = True
-                self._pipeline_flags["guardrail_type"] = intent
-
-            return {
-                **state,
-                "intent": intent,
-                "final_answer": result.get("response_if_not_analytics", ""),
-            }
-
-        return self._timed("route_intent", _inner, state)
-
-    def _route_based_on_intent(self, state: AgentState) -> str:
-        intent = state.get("intent", "analytics")
-        return "analytics" if intent == "analytics" else "direct_response"
-
-    def _resolve_query_node(self, state: AgentState) -> Dict[str, Any]:
-        """Node 2 — NL-to-SQL with circuit breaker protection."""
-        def _inner(state):
-            question = state["question"]
-            context = state.get("conversation_context")
-            error_history = state.get("_error_history", [])
-            logger.info("Agent 1: Query Resolution")
-
-            # Circuit breaker check
-            if self.circuit_breaker.is_open:
-                logger.warning("Circuit breaker OPEN — returning fallback SQL")
-                self._pipeline_flags["circuit_breaker_open"] = True
-                from agents.query_agent import QueryIntent
-                return {
-                    **state,
-                    "query_intent": QueryIntent(
-                        intent_type="fallback",
-                        entities={},
-                        sql_query=(
-                            "SELECT category, COUNT(*) as count, "
-                            "SUM(revenue) as revenue FROM sales "
-                            "GROUP BY category ORDER BY revenue DESC LIMIT 10"
-                        ),
-                        explanation=(
-                            "LLM is temporarily unavailable. Showing top "
-                            "categories by revenue as a fallback."
-                        ),
+            scope = (self.data_layer.version, hashlib.sha256((report_content or "").encode()).digest())
+            if self._scope != scope:
+                self.clear_memory()
+                self._scope = scope
+            try:
+                result = self.graph.invoke(
+                    AgentState(
+                        question=question,
+                        original_question=question.strip(),
+                        report_content=report_content,
+                        error=None,
+                        query_intent=None,
+                        query_result=None,
+                        final_answer="",
+                        validation_passed=False,
+                        _retry_count=0,
+                        _error_history=[],
+                        _cache_hit=False,
+                        _deadline=start + 60,
                     ),
-                }
-
-            try:
-                # Entity context from memory for context-aware SQL
-                entity_context = ""
-                if self.memory:
-                    try:
-                        entities = self.memory.get_entity_context()
-                        if entities:
-                            parts = [f"{k}={v['value']}" for k, v in entities.items()
-                                     if v.get("weight", 0) > 0.3]
-                            if parts:
-                                entity_context = (
-                                    "\nActive context from conversation: "
-                                    + ", ".join(parts)
-                                )
-                                self._pipeline_flags["entity_context_used"] = True
-                    except Exception:
-                        pass
-
-                full_context = (context or "") + entity_context
-
-                if self.retry_on_error and error_history:
-                    query_intent = self.query_agent.resolve_with_retry(
-                        question,
-                        max_retries=self.max_retries,
-                        context=full_context if full_context.strip() else None,
-                        error_history=error_history,
-                    )
-                else:
-                    query_intent = self.query_agent.resolve_query(
-                        question,
-                        full_context if full_context.strip() else None,
-                    )
-
-                self.circuit_breaker.record_success()
-                return {**state, "query_intent": query_intent}
-
+                    config={"recursion_limit": 20},
+                )
             except Exception as exc:
-                self.circuit_breaker.record_failure()
-                logger.error("Query resolution failed: %s", exc)
-                return {**state, "error": str(exc)}
-
-        return self._timed("resolve_query", _inner, state)
-
-    def _extract_data_node(self, state: AgentState) -> Dict[str, Any]:
-        """Node 3 — Execute SQL via extraction agent."""
-        def _inner(state):
-            logger.info("Agent 2: Data Extraction")
-            result = self.extraction_agent.extract_data(state)
-            if result.get("error"):
-                error_history = state.get("_error_history", [])
-                error_history.append(result["error"])
-                result["_error_history"] = error_history
-                result["_retry_count"] = state.get("_retry_count", 0) + 1
-                logger.warning("Extraction error (retry %d): %s",
-                               result["_retry_count"], result["error"][:120])
-            return result
-
-        return self._timed("extract_data", _inner, state)
-
-    def _validate_node(self, state: AgentState) -> Dict[str, Any]:
-        """Node 4 — Result validation & confidence scoring."""
-        def _inner(state):
-            logger.info("Agent 3: Validation")
-            result = self.validation_agent.validate(state)
-            confidence = result.get("confidence_scores", {})
-            if confidence:
-                logger.info("Confidence: %.1f%%", confidence.get("overall", 0) * 100)
-            return result
-
-        return self._timed("validate", _inner, state)
-
-    def _extract_facts_node(self, state: AgentState) -> Dict[str, Any]:
-        """Node 5 — Extract verifiable facts for hallucination prevention."""
-        def _inner(state):
-            logger.info("Fact Extraction")
-            query_result = state.get("query_result", {})
-            df = query_result.get("dataframe")
-            query_intent = state.get("query_intent")
-
-            facts = []
-            if df is not None and not df.empty and self.fact_extractor:
-                try:
-                    facts = self.fact_extractor.extract_facts(df, query_intent)
-                    logger.info("Extracted %d verifiable facts", len(facts))
-                except Exception as exc:
-                    logger.warning("Fact extraction failed (non-fatal): %s", exc)
-
-            return {**state, "facts": facts}
-
-        return self._timed("extract_facts", _inner, state)
-
-    def _generate_response_node(self, state: AgentState) -> Dict[str, Any]:
-        """Node 6 — Generate grounded NL response."""
-        def _inner(state):
-            logger.info("Agent 4: Response Generation")
-            result = self.response_agent.generate_response(state)
-
-            # Validate against facts
-            facts = state.get("facts", [])
-            if facts and result.get("final_answer") and self.grounded_generator:
-                try:
-                    validation_result = self.grounded_generator.validate_and_annotate(
-                        result["final_answer"], facts,
-                    )
-                    if validation_result["issues"]:
-                        logger.warning(
-                            "Grounding issues: %d", len(validation_result["issues"]),
-                        )
-                    if validation_result["confidence"] < 0.8:
-                        result["final_answer"] += (
-                            f"\n\nNote: Some insights may require verification "
-                            f"(confidence: {validation_result['confidence']*100:.0f}%)"
-                        )
-                except Exception as exc:
-                    logger.warning("Grounded validation failed (non-fatal): %s", exc)
-
-            return result
-
-        return self._timed("generate_response", _inner, state)
-
-    def _postprocess_node(self, state: AgentState) -> Dict[str, Any]:
-        """Node 7 — Update memory, run evaluation, record analytics."""
-        def _inner(state):
-            logger.info("Postprocessing")
-
-            # ── Update memory ──
-            if self.memory and state.get("final_answer"):
-                try:
-                    entities = {}
-                    intent_str = state.get("intent")
-                    if state.get("query_intent"):
-                        qi = state["query_intent"]
-                        entities = qi.entities if hasattr(qi, "entities") else {}
-
-                    self.memory.add_turn(
-                        question=state["question"],
-                        answer=state["final_answer"],
-                        sql=(
-                            state["query_intent"].sql_query
-                            if state.get("query_intent")
-                            else None
-                        ),
-                        entities=entities,
-                        metadata={
-                            "confidence": state.get("confidence_scores", {}).get("overall", 0),
-                        },
-                        intent=intent_str,
-                    )
-                    logger.info("Saved to conversation memory")
-                except Exception as exc:
-                    logger.warning("Memory update failed: %s", exc)
-
-            # ── Run evaluation ──
-            if self.evaluation and state.get("final_answer"):
-                try:
-                    query_result = state.get("query_result", {})
-                    df = query_result.get("dataframe")
-                    if df is not None:
-                        eval_result = self.evaluation.evaluate_response(
-                            question=state["question"],
-                            sql=(
-                                state["query_intent"].sql_query
-                                if state.get("query_intent")
-                                else ""
-                            ),
-                            result_df=df,
-                            response=state["final_answer"],
-                            facts=state.get("facts", []),
-                        )
-                        logger.info(
-                            "Evaluation: accuracy=%.2f  faithfulness=%.2f  overall=%.2f",
-                            eval_result.accuracy_score,
-                            eval_result.faithfulness_score,
-                            eval_result.overall_score,
-                        )
-                except Exception as exc:
-                    logger.warning("Evaluation failed (non-fatal): %s", exc)
-
-            return state
-
-        return self._timed("postprocess", _inner, state)
-
-    def _handle_error_node(self, state: AgentState) -> Dict[str, Any]:
-        """Terminal node — graceful error response."""
-        error = state.get("error", "Unknown error occurred")
-        logger.error("Error handler invoked: %s", error[:200])
-
-        # Record error in memory analytics
-        if self.memory:
-            try:
-                self.memory.record_error()
-            except Exception:
-                pass
-
-        suggestions = [
-            "Try rephrasing your question",
-            "Ask about specific metrics like revenue, orders, or profit",
-            "Specify a time period or region",
-            "Ask 'What data is available?' to see options",
-        ]
-
-        response = (
-            "I apologize, but I encountered an issue processing your request.\n\n"
-            f"**Error:** {error}\n\n"
-            "**Suggestions:**\n"
-            + "\n".join(f"* {s}" for s in suggestions)
-            + "\n\n**Example questions you can ask:**\n"
-            "* What is the total revenue?\n"
-            "* Show me the top 5 categories by sales\n"
-            "* Compare B2B and B2C orders\n"
-        )
-
-        return {**state, "final_answer": response}
-
-    def _handle_edge_case_node(self, state: AgentState) -> Dict[str, Any]:
-        """Terminal node — edge-case response was already set in preprocess."""
-        logger.info("Edge-case handler (response pre-set)")
-        return state
-
-    # ──────────────────────────────────────────
-    # Routing helpers
-    # ──────────────────────────────────────────
-
-    def _format_edge_case_response(self, edge_result) -> str:
-        response = f"**{edge_result.message}**\n\n"
-        if edge_result.suggestions:
-            response += "**Try one of these instead:**\n"
-            for s in edge_result.suggestions[:5]:
-                response += f"* {s}\n"
-        return response
-
-    def _route_after_preprocess(self, state: AgentState) -> str:
-        if state.get("edge_case_handled"):
-            return "edge_case"
-        if state.get("_cache_hit"):
-            return "cached"
-        return "resolve"
-
-    def _should_validate(self, state: AgentState) -> str:
-        if state.get("error"):
-            retry_count = state.get("_retry_count", 0)
-            if self.retry_on_error and retry_count < self.max_retries:
-                logger.info("Retrying... (attempt %d/%d)", retry_count + 1, self.max_retries)
-                return "retry"
-            return "error"
-        return "validate"
-
-    def _should_extract_facts(self, state: AgentState) -> str:
-        return "extract_facts" if state.get("validation_passed") else "error"
-
-    # ──────────────────────────────────────────
-    # Public API
-    # ──────────────────────────────────────────
-
-    def process_query(self, question: str, report_content: Optional[str] = None) -> str:
-        """
-        Process a user question through the full agent pipeline.
-        Returns just the answer string (backward compatible).
-        """
-        result = self.process_query_with_metadata(question, report_content)
-        return result["answer"]
-
-    def process_query_with_metadata(
-        self, question: str, report_content: Optional[str] = None
-    ) -> Dict[str, Any]:
-        """
-        Process a user question and return rich metadata for the UI.
-
-        Returns:
-            Dict with keys: answer, pipeline_flags, timings, sql_query, chart_data
-        """
-        t0 = time.time()
-        try:
-            logger.info("=" * 80)
-            logger.info("Question: %s", question)
-            logger.info("=" * 80)
-
-            initial_state = AgentState(
-                question=question,
-                query_intent=None,
-                query_result=None,
-                validation_passed=False,
-                final_answer="",
-                error=None,
-                confidence_scores=None,
-                conversation_context=None,
-                edge_case_handled=None,
-                facts=None,
-                report_content=report_content,
-            )
-
-            final_state = self.graph.invoke(initial_state)
-
-            elapsed_ms = (time.time() - t0) * 1000
-            logger.info("Processing complete in %.0f ms", elapsed_ms)
-
-            # Record latency in memory analytics
+                logger.error("Workflow failed (%s)", type(exc).__name__)
+                result = self._handle_error_node({})
+            elapsed = (time.monotonic() - start) * 1000
             if self.memory:
-                try:
-                    self.memory.record_query_latency(elapsed_ms)
-                except Exception:
-                    pass
-
-            # Build per-node timing snapshot for this query
-            node_names = ["preprocess", "route_intent", "resolve_query",
-                          "extract_data", "validate", "extract_facts",
-                          "generate_response", "postprocess"]
-            timings = {"total_ms": round(elapsed_ms, 1)}
-            for n in node_names:
-                vals = self._node_timings.get(n, [])
-                timings[f"{n}_ms"] = round(vals[-1], 1) if vals else 0
-
-            # Extract SQL from query intent
-            sql_query = None
-            if final_state.get("query_intent"):
-                qi = final_state["query_intent"]
-                sql_query = qi.sql_query if hasattr(qi, "sql_query") else None
-
+                self.memory.record_query_latency(elapsed)
+            proposal = result.get("query_intent")
             return {
-                "answer": final_state.get("final_answer", "I couldn't generate a response."),
+                "answer": result["final_answer"],
                 "pipeline_flags": dict(self._pipeline_flags),
-                "timings": timings,
-                "sql_query": sql_query,
-                "chart_data": final_state.get("chart_data"),
+                "timings": {
+                    **{k: round(v, 1) for k, v in self._elapsed.items()},
+                    "total_ms": round(elapsed, 1),
+                },
+                "sql_query": proposal.sql_query if proposal else None,
+                "chart_data": result.get("chart_data"),
             }
 
-        except Exception as exc:
-            elapsed_ms = (time.time() - t0) * 1000
-            logger.error("Orchestrator error after %.0f ms: %s", elapsed_ms, exc)
-            if self.memory:
-                try:
-                    self.memory.record_error()
-                except Exception:
-                    pass
-            return {
-                "answer": f"I encountered an unexpected error: {str(exc)}",
-                "pipeline_flags": dict(self._pipeline_flags) if self._pipeline_flags else {},
-                "timings": {"total_ms": round(elapsed_ms, 1)},
-                "sql_query": None,
-                "chart_data": None,
+    def get_conversation_summary(self):
+        return self.memory.get_conversation_summary() if self.memory else {}
+
+    def get_evaluation_summary(self):
+        return self.evaluation.get_average_scores() if self.evaluation else {}
+
+    def get_node_timings(self):
+        return {
+            name: {
+                "count": len(times),
+                "avg_ms": round(sum(times) / len(times), 1),
+                "p95_ms": round(sorted(times)[int(len(times) * 0.95)], 1),
+                "max_ms": round(max(times), 1),
             }
-
-    # ──────────────────────────────────────────
-    # Analytics & Lifecycle
-    # ──────────────────────────────────────────
-
-    def get_conversation_summary(self) -> Dict[str, Any]:
-        """Get summary of current conversation session."""
-        if self.memory:
-            return self.memory.get_conversation_summary()
-        return {"message": "Memory not enabled"}
-
-    def get_evaluation_summary(self) -> Dict[str, float]:
-        """Get average evaluation scores."""
-        if self.evaluation:
-            return self.evaluation.get_average_scores()
-        return {"message": "Evaluation not enabled"}
-
-    def get_node_timings(self) -> Dict[str, Dict[str, float]]:
-        """Return per-node timing stats (avg, p95, count)."""
-        stats = {}
-        for node, timings in self._node_timings.items():
-            if not timings:
-                continue
-            sorted_t = sorted(timings)
-            stats[node] = {
-                "count": len(timings),
-                "avg_ms": round(sum(timings) / len(timings), 1),
-                "p95_ms": round(sorted_t[int(len(sorted_t) * 0.95)], 1),
-                "max_ms": round(sorted_t[-1], 1),
-            }
-        return stats
+            for name, times in self._node_timings.items()
+            if times
+        }
 
     def clear_memory(self):
-        """Clear conversation memory."""
         if self.memory:
             self.memory.clear()
-            logger.info("Memory cleared")
-        if hasattr(self.router_agent, "reset_streaks"):
-            self.router_agent.reset_streaks()
+        if self.evaluation:
+            self.evaluation.evaluation_history.clear()
+        self.router_agent.reset_streaks()
 
-    def generate_summary(self) -> str:
-        """Generate a comprehensive summary of the retail data."""
-        try:
-            logger.info("Generating Data Summary...")
-
-            summary_questions = [
-                "What is the total revenue?",
-                "Which state has the highest revenue?",
-                "What are the top 3 categories by revenue?",
-                "What is the cancellation rate?",
-            ]
-
-            summaries = []
-            for question in summary_questions:
-                answer = self.process_query(question)
-                summaries.append(f"**{question}**\n{answer}\n")
-
-            full_summary = "\n".join(summaries)
-
-            # Session stats
-            session_stats = ""
-            if self.memory:
-                conv = self.get_conversation_summary()
-                session_stats = (
-                    f"\n---\n*Session: {conv.get('turns', 0)} queries processed*"
-                )
-
-            if self.evaluation:
-                eval_summary = self.get_evaluation_summary()
-                if "overall" in eval_summary:
-                    session_stats += (
-                        f"\n*Quality Score: {eval_summary['overall']*100:.1f}%*"
-                    )
-
-            return (
-                "# Retail Insights Summary Report\n\n"
-                f"{full_summary}\n{session_stats}\n"
-                "---\n*Generated by Retail Insights Assistant (Enhanced)*\n"
-            )
-
-        except Exception as exc:
-            return f"Error generating summary: {str(exc)}"
+    def generate_summary(self):
+        return snapshot_report(self.data_layer)
 
 
-# ────────────────────────────────────────────────
-# Singleton
-# ────────────────────────────────────────────────
+def snapshot_report(data_layer):
+    """The dashboard and the downloadable report use the same snapshot and definitions."""
+    stats = data_layer.get_summary_stats()
+    if not stats:
+        return "No valid dataset is loaded."
+    totals = stats["overall"]
+    lines = [
+        "# Retail insights",
+        totals["date_range"],
+        f"Reported revenue (INR): {totals['total_revenue']:,.2f}",
+        f"Estimated profit (30% of revenue, INR): {totals['total_profit']:,.2f}",
+        f"Orders: {totals['total_orders']:,}",
+        f"Orders with cancellations: {totals['cancelled_orders']:,}",
+    ]
+    if data_layer.excluded_rows:
+        lines.append(f"International lines excluded from totals: {data_layer.excluded_rows:,}")
+    if note := revenue_note(totals):
+        lines.append(note)
+    for key, label in [("top_states", "state"), ("by_category", "category")]:
+        lines.append(f"## Leading {label} results by revenue")
+        lines.extend(f"* {row[label]}: INR {row['revenue']:,.2f}" for row in stats[key][:5])
+    return "\n\n".join(lines)
 
-_orchestrator_instance = None
 
-
-def get_orchestrator() -> AgentOrchestrator:
-    """Get singleton instance of AgentOrchestrator."""
-    global _orchestrator_instance
-    if _orchestrator_instance is None:
-        _orchestrator_instance = AgentOrchestrator()
-    return _orchestrator_instance
-
-
-def reset_orchestrator():
-    """Reset the orchestrator instance."""
-    global _orchestrator_instance
-    _orchestrator_instance = None
+def get_orchestrator(data_layer=None):
+    """Build a fresh session. The Streamlit caller retains it in session_state."""
+    return AgentOrchestrator(data_layer=data_layer)

@@ -1,301 +1,60 @@
-# Test Results & Verification
+# Verification and release checks
 
-## Testing Overview
+Run the following commands from a Python 3.12 environment. The pytest suite uses temporary in-memory databases, synthetic sales and local model doubles. No paid provider calls are needed.
 
-This document contains results from testing the Retail Insights Assistant system.
-
----
-
-## ✅ Unit Tests
-
-### Test Execution
 ```bash
-pytest tests/test_agents.py -v
+python -m pip install -r requirements-dev.txt
+python -m pip check
+ruff check .
+ruff format --check .
+python -m pytest -q
+python test_data_only.py
+python demo_system.py
 ```
 
-### Expected Results
-- ✅ Query Resolution Agent: Converts NL to SQL successfully
-- ✅ Data Extraction Agent: Executes queries correctly
-- ✅ Validation Agent: Validates data quality
-- ✅ Data Layer: Initializes and queries DuckDB
+The last two commands read the configured snapshot. Test output changes with the snapshot and the checked-out revision. Record both identifiers with release results.
 
----
+## Bundled snapshot
 
-## 📊 Demo Test Results
+The following baseline applies to CSV Git blob `ee2f76ce3e0ff8b0fd82f4c1f2cb901f6d7fd19b`. Run `python test_data_only.py` and `python demo_system.py` with the default data path to reproduce the summary. The date range covers 31 March through 29 June 2022.
 
-### Test 1: Simple Aggregation
-**Question**: "What were total sales in 2023?"
+| Check | Expected |
+| --- | ---: |
+| Source lines | 120,379 |
+| Excluded international lines | 1 |
+| Included lines and distinct orders | 120,378 each |
+| Orders with cancellations | 17,185 |
+| Cancellation rate | 14.276% |
+| Gross order amount | ₹73,410,501.40 |
+| Gross average order value | ₹609.83 |
+| Reported revenue | ₹66,997,478.00 |
+| Revenue on 1,851 returned lines, already included above | ₹1,205,590.00 |
 
-**Expected Output**:
-```
-Agent 1: Query Resolution
-  Generated SQL: SELECT SUM(revenue) as total_revenue, COUNT(*) as transactions 
-                 FROM sales WHERE year = 2023
+These totals reconcile to the recorded fields in this file. Refunds, alternate state names and any upstream loss of order lines require source-system reconciliation. The application normalizes case and whitespace in state names and leaves spelling variants and abbreviations distinct.
 
-Agent 2: Data Extraction
-  Query executed successfully. Retrieved 1 rows.
+## Regression coverage
 
-Agent 3: Validation
-  Validation passed: 1 rows, 2 columns
+| Surface | Expected behavior | Tests |
+| --- | --- | --- |
+| Session isolation | Another browser cannot reuse the first browser's conversation, connection or upload | [Release regressions](../tests/test_retail_production.py), [data](../tests/test_data.py) |
+| Analytics | Multiple lines on one order preserve revenue and count as one order. README totals match the importer and dashboard | [Data](../tests/test_data.py) |
+| Uploads | CSV, XLSX and JSON records load. Bad dates, amounts, unsupported currencies and incompatible replacements leave existing data intact | [Data](../tests/test_data.py) |
+| Planning and execution | SQL is checked on the first attempt. Invalid plans stop within the retry budget. A timeout never triggers an unrelated query | [Workflow](../tests/test_workflow.py), [agents](../tests/test_agents.py) |
+| Answers | Unsupported numbers are withheld. Changing the report, year or dataset prevents stale answers | [Workflow](../tests/test_workflow.py) |
+| User interface | Streamlit pages, reset, no-key operation and two independent sessions run through AppTest | [Workflow](../tests/test_workflow.py), [release regressions](../tests/test_retail_production.py) |
 
-Agent 4: Response Generation
-  Response generated successfully
+## Measuring model behavior
 
-Answer: In 2023, total sales reached $XX,XXX,XXX.XX across XX,XXX transactions, 
-        representing a strong performance year for the business.
-```
+[EvaluationFramework](../utils/evaluation.py) compares the candidate's pandas DataFrame with the output of a reference SQL query for each of six questions. Match column names, row order and values on the same frozen dataset. Numeric comparison uses an absolute tolerance of `0.000001`. An exception, missing result or text-only answer fails that case.
 
----
+The offline tests check the evaluator itself with matching and deliberately wrong results. They do not measure a live model's accuracy. Before changing providers, run a separate evaluation with approved data across the retail team's actual question mix. Include empty results, multi-line orders, returns, mixed statuses, dates, regional filters and follow-ups.
 
-### Test 2: Regional Analysis
-**Question**: "Which region performed best?"
+The **Evaluation** page shows the share of displayed numeric narratives supported by result cells. Withheld narratives, database-only responses and responses with no numeric claims do not count in that denominator. Track fallback frequency independently. A high support rate can coexist with poor SQL.
 
-**Expected Output**:
-```
-Agent workflow execution...
+## Before a shared release
 
-Answer: The West region led in revenue performance with $X,XXX,XXX.XX (XX% of total), 
-        followed by North with $X,XXX,XXX.XX (XX%), and South with $X,XXX,XXX.XX (XX%). 
-        The West region's strong performance was driven primarily by Electronics 
-        and Home & Garden categories.
-```
-
----
-
-### Test 3: Category Analysis
-**Question**: "Top 3 categories by revenue?"
-
-**Expected Output**:
-```
-Answer: The top three categories by revenue are:
-
-1. Electronics: $X,XXX,XXX.XX (XX% of total)
-2. Home & Garden: $X,XXX,XXX.XX (XX% of total)
-3. Clothing: $X,XXX,XXX.XX (XX% of total)
-
-Electronics maintained its leading position throughout all periods, 
-with particularly strong performance in Q4 driven by holiday shopping.
-```
-
----
-
-## 🎯 Functional Testing
-
-### Feature: Conversational Q&A
-- ✅ Natural language question input
-- ✅ Multi-turn conversations
-- ✅ Context retention
-- ✅ Conversation history display
-- ✅ Clear history function
-
-### Feature: Summary Generation
-- ✅ Automated report generation
-- ✅ Multi-metric analysis
-- ✅ Trend identification
-- ✅ Export to markdown
-
-### Feature: Data Explorer
-- ✅ Regional breakdown visualization
-- ✅ Category performance charts
-- ✅ Yearly trend graphs
-- ✅ Interactive data tables
-
----
-
-## ⚡ Performance Testing
-
-### Query Response Times
-
-| Query Type | Dataset Size | Response Time | Status |
-|------------|--------------|---------------|--------|
-| Simple aggregation | 50K rows | < 1s | ✅ Pass |
-| Complex join | 50K rows | < 2s | ✅ Pass |
-| Multi-table query | 50K rows | < 3s | ✅ Pass |
-| Full summary | 50K rows | < 5s | ✅ Pass |
-
-### LLM API Performance
-
-| Provider | Model | Avg Latency | Status |
-|----------|-------|-------------|--------|
-| OpenAI | GPT-4 | 2-4s | ✅ Good |
-| OpenAI | GPT-3.5 | 1-2s | ✅ Excellent |
-| Google | Gemini Pro | 2-3s | ✅ Good |
-
----
-
-## 🔍 Integration Testing
-
-### Database Operations
-- ✅ CSV data loading
-- ✅ DuckDB initialization
-- ✅ Index creation
-- ✅ Query execution
-- ✅ Result retrieval
-
-### Agent Workflow
-- ✅ Query resolution → Extraction
-- ✅ Extraction → Validation
-- ✅ Validation → Response (success path)
-- ✅ Error handling (failure path)
-- ✅ State management
-
-### UI Components
-- ✅ System initialization
-- ✅ Tab navigation
-- ✅ Sidebar metrics
-- ✅ Example question buttons
-- ✅ Download functionality
-
----
-
-## 🐛 Bug Testing
-
-### Known Issues & Resolutions
-
-**Issue 1**: Long response times for first query
-- **Cause**: Cold start (model loading, data initialization)
-- **Resolution**: Acceptable, subsequent queries are fast
-- **Status**: ✅ Not a bug, expected behavior
-
-**Issue 2**: LLM occasionally generates invalid SQL
-- **Cause**: Complex query ambiguity
-- **Resolution**: Validation agent catches and handles
-- **Status**: ✅ Resolved
-
-**Issue 3**: Memory usage grows with conversation history
-- **Cause**: Storing full DataFrame in state
-- **Resolution**: Store only summaries, clear history option
-- **Status**: ✅ Resolved
-
----
-
-## 📋 Edge Case Testing
-
-### Tested Edge Cases
-
-1. **Empty Results**
-   - Query: "Show sales for year 2030"
-   - Expected: "No data found for the specified period"
-   - Result: ✅ Handled correctly
-
-2. **Invalid Date Range**
-   - Query: "Sales from 2025"
-   - Expected: "Data only available for 2021-2023"
-   - Result: ✅ Handled correctly
-
-3. **Ambiguous Query**
-   - Query: "Show me everything"
-   - Expected: Clarification request or sample data
-   - Result: ✅ Returns sample with explanation
-
-4. **Very Large Result Set**
-   - Query: "Show all transactions"
-   - Expected: Summarized view, not 50K rows
-   - Result: ✅ Correctly summarizes
-
----
-
-## 🔐 Security Testing
-
-### Tested Security Measures
-
-- ✅ API keys not exposed in logs
-- ✅ .env file not committed to repo
-- ✅ No SQL injection vulnerabilities (parameterized queries)
-- ✅ Input validation on user queries
-- ✅ Error messages don't leak sensitive info
-
----
-
-## 📊 Sample Screenshots
-
-### Screenshot 1: Q&A Interface
-**Location**: `screenshots/qa_interface.png`
-**Shows**: User asking "What were total sales in 2023?" with response
-
-### Screenshot 2: Summary Report
-**Location**: `screenshots/summary_report.png`
-**Shows**: Generated comprehensive summary with metrics
-
-### Screenshot 3: Data Explorer
-**Location**: `screenshots/data_explorer.png`
-**Shows**: Regional performance charts and tables
-
-### Screenshot 4: Agent Workflow
-**Location**: `screenshots/agent_workflow.png`
-**Shows**: Terminal output showing agent execution
-
----
-
-## ✅ Acceptance Criteria
-
-### Core Requirements
-- ✅ Accept CSV sales dataset
-- ✅ Support summarization mode
-- ✅ Support conversational Q&A mode
-- ✅ Multi-agent implementation (4+ agents)
-- ✅ LLM integration (OpenAI/Gemini)
-- ✅ Data layer (DuckDB)
-- ✅ UI (Streamlit)
-
-### Technical Requirements
-- ✅ Prompt engineering for consistent responses
-- ✅ Conversation context maintenance
-- ✅ Scalability design (100GB+ architecture)
-- ✅ Error handling and validation
-- ✅ Code documentation
-
-### Deliverables
-- ✅ Working codebase
-- ✅ Sample data generation
-- ✅ Dependencies list
-- ✅ Setup instructions
-- ✅ Architecture documentation
-- ✅ Test results (this document)
-- ✅ Screenshots/demo evidence
-- ✅ README with technical notes
-
----
-
-## 🎓 Recommendations
-
-### For Production Deployment
-1. **Add monitoring**: Datadog/CloudWatch integration
-2. **Implement caching**: Redis for query results
-3. **Add authentication**: User login and access control
-4. **API rate limiting**: Protect against abuse
-5. **Async processing**: For long-running queries
-6. **Database pooling**: Handle concurrent users
-
-### For Enhanced Features
-1. **Export options**: PDF, Excel, CSV
-2. **Scheduled reports**: Email daily/weekly summaries
-3. **Alert system**: Notify on anomalies
-4. **Custom metrics**: User-defined KPIs
-5. **Data refresh**: Automated ETL pipeline
-6. **Mobile app**: iOS/Android interface
-
----
-
-## 📝 Test Summary
-
-**Total Tests**: 15+  
-**Passed**: 15  
-**Failed**: 0  
-**Skipped**: 0  
-
-**Coverage**:
-- Unit Tests: ✅ 90%+
-- Integration Tests: ✅ 100%
-- Functional Tests: ✅ 100%
-- Edge Cases: ✅ 100%
-- Security Tests: ✅ 100%
-
-**Overall Status**: ✅ **READY FOR PRODUCTION**
-
----
-
-**Test Report Version**: 1.0  
-**Last Updated**: December 2024  
-**Tested By**: QA Team  
-**Sign-off**: Approved for deployment
+1. Build the image and check the mounted snapshot and HTTP server separately using the [operations guide](SETUP_GUIDE.md#containers-and-recovery).
+2. Complete a real OIDC round trip with viewer, uploader and denied accounts.
+3. Reconcile totals and cancellation definitions with the data owner. Compare candidate SQL results against reference results using a pinned model, prompt revision and dataset version.
+4. Exercise simultaneous sessions, provider delay and rate limits. Record peak memory, query latency, fallback rate and cost per answered question.
+5. Restore the previous image and snapshot in staging. Verify that login, charts, downloads and sample queries recover.

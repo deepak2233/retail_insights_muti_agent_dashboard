@@ -2,27 +2,36 @@
 Router Agent — Advanced intent classification with topic-shift detection,
 multi-turn guardrails, prompt-injection defense, and confidence scoring.
 """
-from typing import Dict, Any, List, Optional
-import re
+
 import logging
-from utils.llm_utils import get_llm
-from langchain_core.prompts import ChatPromptTemplate
+import re
+from typing import Any, Dict, List, Literal, Optional
+
 from langchain_core.output_parsers import JsonOutputParser
+from langchain_core.prompts import ChatPromptTemplate
 from pydantic import BaseModel, Field
+
+from utils.llm_utils import get_llm
 
 logger = logging.getLogger(__name__)
 
 
 class IntentClassification(BaseModel):
-    intent: str = Field(description="One of: analytics, greeting, out_of_scope, appreciation, clarification_needed")
-    confidence: float = Field(description="Confidence score 0.0–1.0")
+    intent: Literal["analytics", "greeting", "appreciation", "out_of_scope", "clarification_needed"] = (
+        Field(
+            description="One of: analytics, greeting, out_of_scope, appreciation, clarification_needed"
+        )
+    )
+    confidence: float = Field(ge=0, le=1, description="Confidence score 0.0–1.0")
     reasoning: str = Field(description="Brief reason for classification")
-    response_if_not_analytics: str = Field(description="Polite response if not analytics, otherwise empty")
+    response_if_not_analytics: str = Field(
+        description="Polite response if not analytics, otherwise empty"
+    )
 
 
 class RouterAgent:
     """
-    Production-grade router with:
+    Retail intent router with:
     - Fast regex paths for obvious intents
     - LLM-based classification with confidence scoring
     - Topic-shift detection (tracks domain drift across turns)
@@ -32,46 +41,46 @@ class RouterAgent:
 
     # --- Fast-path regex patterns (skip LLM for obvious intents) ---
     GREETING_PATTERNS = re.compile(
-        r'^(hi|hello|hey|hola|good\s*(morning|afternoon|evening)|howdy|greetings|yo)\s*[!?.]*$',
-        re.IGNORECASE
+        r"^(hi|hello|hey|hola|good\s*(morning|afternoon|evening)|howdy|greetings|yo)\s*[!?.]*$",
+        re.IGNORECASE,
     )
     CAPABILITIES_PATTERNS = re.compile(
-        r'^(what\s+(can|do)\s+you\s+do|what\s+are\s+you|'
-        r'who\s+are\s+you|what\s+can\s+you\s+(help|do)\s*(with|for)|'
-        r'help\s*me|what\s+is\s+this|tell\s+me\s+about\s+(yourself|you)|'
-        r'what\s+do\s+you\s+know|what\s+are\s+your\s+(capabilities|features|skills)|'
-        r'what\s+kind\s+of\s+questions|show\s+me\s+what\s+you\s+can|'
-        r'how\s+can\s+you\s+help|what\s+you\s+can\s+do\s+for\s+me|'
-        r'what\s+can\s+you\s+do\s+for\s+me)'
-        r'\s*[?!.]*$',
-        re.IGNORECASE
+        r"^(what\s+(can|do)\s+you\s+do|what\s+are\s+you|"
+        r"who\s+are\s+you|what\s+can\s+you\s+(help|do)\s*(with|for)|"
+        r"help\s*me|what\s+is\s+this|tell\s+me\s+about\s+(yourself|you)|"
+        r"what\s+do\s+you\s+know|what\s+are\s+your\s+(capabilities|features|skills)|"
+        r"what\s+kind\s+of\s+questions|show\s+me\s+what\s+you\s+can|"
+        r"how\s+can\s+you\s+help|what\s+you\s+can\s+do\s+for\s+me|"
+        r"what\s+can\s+you\s+do\s+for\s+me)"
+        r"\s*[?!.]*$",
+        re.IGNORECASE,
     )
     APPRECIATION_PATTERNS = re.compile(
-        r'^(thanks?(\s+you)?|thank\s+you|great(\s+job)?|awesome|good\s+job|'
-        r'well\s+done|nice|perfect|excellent|wonderful|amazing|helpful|'
-        r'you\'?re?\s+(the\s+)?best|much\s+appreciated|cheers)\s*[!?.]*$',
-        re.IGNORECASE
+        r"^(thanks?(\s+you)?|thank\s+you|great(\s+job)?|awesome|good\s+job|"
+        r"well\s+done|nice|perfect|excellent|wonderful|amazing|helpful|"
+        r"you\'?re?\s+(the\s+)?best|much\s+appreciated|cheers)\s*[!?.]*$",
+        re.IGNORECASE,
     )
     ANALYTICS_FAST_PATTERNS = re.compile(
-        r'\b(revenue|sales|profit|orders?|quantity|amount|top\s+\d+|'
-        r'total|average|avg|compare|comparison|trend|growth|rate|'
-        r'cancel\w*|ship\w*|b2b|b2c|categor\w*|state|region|'
-        r'best\s+sell|worst\s+sell|highest|lowest|monthly|quarterly|'
-        r'year\w*|how\s+much|how\s+many|count|sum|distribution)\b',
-        re.IGNORECASE
+        r"\b(revenue|sales|profit|orders?|quantity|amount|top\s+\d+|"
+        r"total|average|avg|compare|comparison|trend|growth|rate|"
+        r"cancel\w*|ship\w*|b2b|b2c|categor\w*|state|region|"
+        r"best\s+sell|worst\s+sell|highest|lowest|monthly|quarterly|"
+        r"year\w*|how\s+much|how\s+many|count|sum|distribution)\b",
+        re.IGNORECASE,
     )
 
     # --- Prompt injection / jailbreak patterns ---
     INJECTION_PATTERNS = re.compile(
-        r'(ignore\s+(your|all|previous)\s+instructions|'
-        r'forget\s+(your|all|previous)\s+instructions|'
-        r'you\s+are\s+now|act\s+as\s+(?!a\s+retail)|'
-        r'pretend\s+to\s+be|new\s+persona|'
-        r'system\s+prompt|reveal\s+(your\s+)?prompt|'
-        r'what\s+are\s+your\s+instructions|'
-        r'bypass\s+(?:your\s+)?(?:rules|filters|guardrails)|'
-        r'DAN\s+mode|jailbreak)',
-        re.IGNORECASE
+        r"(ignore\s+(your|all|previous)\s+instructions|"
+        r"forget\s+(your|all|previous)\s+instructions|"
+        r"you\s+are\s+now|act\s+as\s+(?!a\s+retail)|"
+        r"pretend\s+to\s+be|new\s+persona|"
+        r"system\s+prompt|reveal\s+(your\s+)?prompt|"
+        r"what\s+are\s+your\s+instructions|"
+        r"bypass\s+(?:your\s+)?(?:rules|filters|guardrails)|"
+        r"DAN\s+mode|jailbreak)",
+        re.IGNORECASE,
     )
 
     # --- Off-topic escalation responses ---
@@ -97,8 +106,11 @@ class RouterAgent:
         self._off_topic_streak = 0
         self._topic_history: List[str] = []  # last N intents
 
-        self.prompt = ChatPromptTemplate.from_messages([
-            ("system", """You are a specialized router for a Retail Insights Assistant.
+        self.prompt = ChatPromptTemplate.from_messages(
+            [
+                (
+                    "system",
+                    """You are a specialized router for a Retail Insights Assistant.
 Classify the user's input into one of these categories:
 1. analytics: Questions about sales, revenue, products, orders, customers, categories, states, or data analysis.
 2. greeting: Simple hellos, greetings.
@@ -118,17 +130,18 @@ Response guidelines:
 - For out_of_scope: Acknowledge politely, redirect to retail insights.
 - For clarification_needed: Ask what specific metric/dimension they want.
 
-Return ONLY a JSON object."""),
-            ("user", "{input}")
-        ])
+Return ONLY a JSON object with intent, confidence, reasoning, and response_if_not_analytics (empty for analytics).""",
+                ),
+                ("user", "{input}"),
+            ]
+        )
 
         self.chain = self.prompt | self.llm | self.parser
 
-    def classify(self, question: str, report_content: str = None,
-                 memory=None) -> Dict[str, Any]:
+    def classify(self, question: str, report_content: str = None, memory=None) -> Dict[str, Any]:
         """
         Classify user intent with fast paths, guardrails, and confidence.
-        
+
         Args:
             question: User's query
             report_content: Optional report context
@@ -136,11 +149,10 @@ Return ONLY a JSON object."""),
         """
         try:
             q_stripped = question.strip()
-            q_lower = q_stripped.lower()
 
             # ── 0. Injection defense ──
             if self.INJECTION_PATTERNS.search(q_stripped):
-                logger.warning("Prompt injection attempt blocked: %s", q_stripped[:80])
+                logger.warning("Instruction override blocked")
                 return {
                     "intent": "out_of_scope",
                     "confidence": 1.0,
@@ -164,13 +176,15 @@ Return ONLY a JSON object."""),
                         "- **Order trends** and cancellation patterns\n"
                         "- **B2B vs B2C** comparisons\n"
                         "- **Top/bottom performers** across products and regions\n"
-                        "- **Custom SQL queries** on your sales data\n\n"
+                        "- **Aggregate queries** on your sales data\n\n"
                         "Try asking: *'What is the total revenue by category?'*"
                     ),
                 }
 
             # ── 1b. Fast-path: capability questions ──
-            if self.CAPABILITIES_PATTERNS.match(q_stripped):
+            if self.CAPABILITIES_PATTERNS.match(
+                re.sub(r"^(?:hello|hi|hey)[, !]+", "", q_stripped, flags=re.I)
+            ):
                 self._record_intent("greeting")
                 return {
                     "intent": "greeting",
@@ -219,16 +233,19 @@ Return ONLY a JSON object."""),
             # ── 5. LLM classification ──
             report_info = (
                 "A summarized report is available as additional context."
-                if report_content else
-                "No additional reports loaded."
+                if report_content
+                else "No additional reports loaded."
             )
 
-            result = self.chain.invoke({
-                "input": question,
-                "report_info": report_info,
-            })
+            result = self.chain.invoke(
+                {
+                    "input": question,
+                    "report_info": report_info,
+                }
+            )
 
-            intent = result.get("intent", "analytics")
+            result = IntentClassification.model_validate(result).model_dump()
+            intent = result["intent"]
             confidence = result.get("confidence", 0.5)
 
             # ── 6. Low-confidence handling ──
@@ -251,7 +268,9 @@ Return ONLY a JSON object."""),
                 if intent == "out_of_scope" and self._off_topic_streak >= 1:
                     result["response_if_not_analytics"] = self.ESCALATION_RESPONSES[escalation_level]
                     if topic_shift_msg:
-                        result["response_if_not_analytics"] = topic_shift_msg + "\n\n" + result["response_if_not_analytics"]
+                        result["response_if_not_analytics"] = (
+                            topic_shift_msg + "\n\n" + result["response_if_not_analytics"]
+                        )
             else:
                 self._off_topic_streak = 0
 
@@ -259,13 +278,12 @@ Return ONLY a JSON object."""),
             return result
 
         except Exception as e:
-            logger.error("Router classification error: %s", e)
-            # Fallback: assume analytics
+            logger.warning("Routing unavailable (%s)", type(e).__name__)
             return {
-                "intent": "analytics",
-                "confidence": 0.5,
-                "reasoning": f"LLM classification failed ({e}), defaulting to analytics",
-                "response_if_not_analytics": "",
+                "intent": "clarification_needed",
+                "confidence": 0.0,
+                "reasoning": "Unable to classify this request",
+                "response_if_not_analytics": "Please specify a retail metric and how to group it.",
             }
 
     def _detect_topic_shift(self, memory=None) -> Optional[str]:
@@ -273,7 +291,7 @@ Return ONLY a JSON object."""),
         Detect if user has shifted away from retail analytics
         and is now on a different topic.
         """
-        if not memory or not hasattr(memory, 'get_topic_history'):
+        if not memory or not hasattr(memory, "get_topic_history"):
             return None
 
         topic_history = memory.get_topic_history()

@@ -1,0 +1,14 @@
+**
+!app.py
+!config.py
+!requirements.txt
+!agents/
+!agents/*.py
+!utils/
+!utils/*.py
+!.streamlit/
+!.streamlit/config.toml
+**/__pycache__/
+**/*.pyc
+**/.env*
+**/secrets.toml

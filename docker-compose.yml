@@ -1,23 +1,17 @@
-version: '3.8'
-
 services:
   retail-insights:
     build: .
-    container_name: retail-insights-assistant
     ports:
-      - "8501:8501"
+      - "127.0.0.1:8501:8501"
+    env_file:
+      - path: .env
+        required: false
     environment:
-      - LLM_PROVIDER=${LLM_PROVIDER}
-      - OPENAI_API_KEY=${OPENAI_API_KEY}
-      - GOOGLE_API_KEY=${GOOGLE_API_KEY}
-      - OPENAI_MODEL=${OPENAI_MODEL}
-      - GEMINI_MODEL=${GEMINI_MODEL}
+      AUTH_REQUIRED: ${AUTH_REQUIRED:-false}
+      DATA_PATH: /app/data/processed_sales_data.csv
     volumes:
-      - ./data:/app/data
-      - ./logs:/app/logs
+      - ${SALES_FILE:-./data/processed_sales_data.csv}:/app/data/processed_sales_data.csv:ro
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
     restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8501/_stcore/health"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
