@@ -24,6 +24,7 @@ Select one provider. Plain environment variables take precedence over values loa
 
 | `LLM_PROVIDER` | Key | Model selector | Endpoint |
 | --- | --- | --- | --- |
+| `openrouter` | `OPENROUTER_API_KEY` | `OPENROUTER_MODEL` | Fixed OpenRouter HTTPS endpoint |
 | `google` | `GOOGLE_API_KEY` | `GEMINI_MODEL` | Google Gemini |
 | `openai` | `OPENAI_API_KEY` | `OPENAI_MODEL` | `OPENAI_BASE_URL`, defaulting to the OpenAI API |
 | `groq` | `GROQ_API_KEY` | `GROQ_MODEL` | Groq's OpenAI-compatible endpoint |

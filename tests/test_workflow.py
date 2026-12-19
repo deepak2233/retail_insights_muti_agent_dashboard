@@ -239,6 +239,7 @@ def test_browser_role_changes_reset_workflow(scenario, monkeypatch):
     sign_in("owner@example.com")
     assert "Data Upload" in app.radio[0].options
     owner = app.session_state["orchestrator"]
+    app.radio[0].set_value("AI Assistant").run()
     app.chat_input[0].set_value(QUESTION).run()
     sign_in("viewer@example.com")
     assert "Data Upload" not in app.radio[0].options

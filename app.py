@@ -4,13 +4,12 @@ from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
-import plotly.express as px
-import plotly.graph_objects as go
 import streamlit as st
 
 from agents.orchestrator import get_orchestrator
 from config import get_secret, settings
 from utils.access import Access, authorize
+from utils.dashboard_ui import apply_theme, render_overview
 from utils.data_layer import REQUIRED, get_data_layer, read_upload, revenue_note
 from utils.llm_utils import configured_provider
 
@@ -18,236 +17,12 @@ from utils.llm_utils import configured_provider
 # PAGE CONFIGURATION
 # ============================================================================
 st.set_page_config(
-    page_title="Retail Insights AI", page_icon="📊", layout="wide", initial_sidebar_state="expanded"
+    page_title="Retail Insights AI", page_icon="📊", layout="wide", initial_sidebar_state="auto"
 )
 
-# ============================================================================
-# MODERN BUSINESS CSS
-# ============================================================================
-st.markdown(
-    """
-<style>
-    /* Hide Streamlit defaults */
-    #MainMenu {visibility: hidden;}
-    footer {visibility: hidden;}
-
-    /* Professional Dark SaaS Theme */
-    :root {
-        --primary: #818cf8;
-        --secondary: #6366f1;
-        --bg-main: #0f172a;
-        --card-bg: #1e293b;
-        --border: #334155;
-        --text-main: #e2e8f0;
-        --text-muted: #94a3b8;
-        --accent-glow: rgba(129, 140, 248, 0.15);
-    }
-
-    [data-testid="stAppViewContainer"] {
-        background-color: var(--bg-main);
-        color: var(--text-main);
-    }
-
-    /* Dark Hero Section */
-    .hero-section {
-        background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%);
-        padding: 2rem;
-        border-radius: 16px;
-        border: 1px solid var(--border);
-        margin-bottom: 2rem;
-        box-shadow: 0 4px 20px rgba(0, 0, 0, 0.3);
-    }
-
-    .hero-title {
-        font-size: 2.2rem;
-        font-weight: 700;
-        color: #f1f5f9;
-        margin: 0;
-        background: linear-gradient(135deg, #818cf8, #c084fc);
-        -webkit-background-clip: text;
-        -webkit-text-fill-color: transparent;
-    }
-
-    .hero-subtitle {
-        color: var(--text-muted) !important;
-    }
-
-    /* KPI Cards - Dark & Modern */
-    .kpi-card {
-        background: var(--card-bg);
-        border: 1px solid var(--border);
-        border-radius: 12px;
-        padding: 1.25rem;
-        transition: all 0.3s ease;
-        box-shadow: 0 2px 8px rgba(0,0,0,0.2);
-    }
-
-    .kpi-card:hover {
-        transform: translateY(-3px);
-        border-color: var(--primary);
-        box-shadow: 0 4px 16px var(--accent-glow);
-    }
-
-    .kpi-value { color: #f1f5f9; }
-    .kpi-label { color: var(--text-muted); }
-    .kpi-trend { color: var(--text-muted); font-size: 0.8rem; }
-    .trend-up { color: #4ade80; }
-    .trend-down { color: #f87171; }
-
-    /* Chat Messages - Dark bubbles */
-    .chat-window {
-        background: var(--card-bg);
-        border: 1px solid var(--border);
-        border-radius: 16px;
-        padding: 1.5rem;
-        margin-top: 1rem;
-    }
-
-    .message-bubble {
-        padding: 1rem 1.25rem;
-        border-radius: 12px;
-        margin-bottom: 1rem;
-        max-width: 85%;
-        line-height: 1.5;
-        font-size: 0.95rem;
-    }
-
-    .user-message {
-        background: var(--primary);
-        color: white;
-        margin-left: auto;
-        border-bottom-right-radius: 2px;
-    }
-
-    .ai-message {
-        background: #334155;
-        color: var(--text-main);
-        border: 1px solid var(--border);
-        margin-right: auto;
-        border-bottom-left-radius: 2px;
-    }
-
-    .message-meta {
-        font-size: 0.75rem;
-        margin-bottom: 0.25rem;
-        color: var(--text-muted);
-        display: block;
-    }
-
-    /* Buttons & Inputs */
-    .stButton button {
-        border-radius: 8px !important;
-        padding: 0.5rem 1.5rem !important;
-        font-weight: 600 !important;
-    }
-
-    /* Section Headers */
-    .section-title {
-        color: #f1f5f9 !important;
-    }
-    .section-desc {
-        color: var(--text-muted) !important;
-    }
-
-    /* Chart Cards */
-    .chart-card {
-        background: var(--card-bg);
-        border: 1px solid var(--border);
-        border-radius: 12px;
-        padding: 1rem;
-        margin-bottom: 1rem;
-    }
-    .chart-header {
-        color: var(--text-muted);
-        font-size: 0.9rem;
-        font-weight: 600;
-        margin-bottom: 0.5rem;
-    }
-
-    /* Footer */
-    .app-footer {
-        margin-top: 3rem;
-        padding: 1.5rem;
-        text-align: center;
-        color: var(--text-muted);
-        border-top: 1px solid var(--border);
-    }
-    .app-footer p { margin: 0.2rem 0; }
-
-    /* Status Pill */
-    .status-pill {
-        background: rgba(74, 222, 128, 0.15);
-        color: #4ade80;
-        padding: 0.4rem 1rem;
-        border-radius: 999px;
-        font-size: 0.85rem;
-        font-weight: 600;
-        display: inline-flex;
-        align-items: center;
-        gap: 0.4rem;
-    }
-    .status-dot {
-        width: 8px; height: 8px;
-        background: #4ade80;
-        border-radius: 50%;
-        display: inline-block;
-    }
-
-    /* Streamlit widget overrides for dark mode */
-    [data-testid="stMetricValue"] { color: #f1f5f9 !important; }
-    [data-testid="stMetricLabel"] { color: var(--text-muted) !important; }
-    .stTabs [data-baseweb="tab"] { color: var(--text-muted); }
-    .stTabs [aria-selected="true"] { color: var(--primary) !important; }
-    .stExpander { border-color: var(--border) !important; }
-
-    /* Pipeline Badges */
-    .pipeline-badges { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.5rem; }
-    .badge {
-        padding: 0.2rem 0.6rem;
-        border-radius: 999px;
-        font-size: 0.72rem;
-        font-weight: 600;
-        display: inline-flex;
-        align-items: center;
-        gap: 0.3rem;
-    }
-    .badge-cache    { background: rgba(74,222,128,0.15); color: #4ade80; }
-    .badge-spell    { background: rgba(96,165,250,0.15); color: #60a5fa; }
-    .badge-guard    { background: rgba(251,191,36,0.15); color: #fbbf24; }
-    .badge-dup      { background: rgba(148,163,184,0.18); color: #94a3b8; }
-    .badge-topic    { background: rgba(192,132,252,0.15); color: #c084fc; }
-    .badge-circuit  { background: rgba(248,113,113,0.15); color: #f87171; }
-    .badge-intent   { background: rgba(129,140,248,0.12); color: #818cf8; }
-    .badge-time     { background: rgba(148,163,184,0.10); color: #94a3b8; }
-    .badge-entity   { background: rgba(45,212,191,0.15); color: #2dd4bf; }
-</style>
-""",
-    unsafe_allow_html=True,
-)
-
-# Custom Sidebar Styling
-st.markdown(
-    """
-<style>
-    [data-testid="stSidebar"] {
-        background-color: #1e293b;
-        border-right: 1px solid #334155;
-    }
-    [data-testid="stSidebar"] * {
-        color: #e2e8f0;
-    }
-    .st-emotion-cache-16txtl3 {
-        padding: 2rem 1rem;
-    }
-</style>
-""",
-    unsafe_allow_html=True,
-)
+apply_theme()
 
 
-# ============================================================================
-# SESSION STATE
-# ============================================================================
 def reset_session():
     data = st.session_state.get("data_layer")
     if data is not None:
@@ -292,7 +67,7 @@ def init_session(access):
         try:
             st.session_state.orchestrator = get_orchestrator(data_layer=data)
         except Exception:
-            st.sidebar.info("Chat unavailable. Check server-side provider configuration.")
+            pass  # The assistant page explains missing provider configuration safely.
     st.session_state.setdefault(
         "messages",
         [
@@ -313,97 +88,24 @@ def clear_conversation():
         st.session_state.orchestrator.clear_memory()
 
 
-def render_hero():
-    """Render hero header section"""
-    col1, col2 = st.columns([5, 1])
-
-    with col1:
-        st.markdown(
-            """
-        <div class="hero-section">
-            <h1 class="hero-title">Retail Insights AI</h1>
-            <p class="hero-subtitle">Sales performance, trends and questions about your current dataset</p>
-        </div>
-        """,
-            unsafe_allow_html=True,
-        )
-
-    with col2:
-        if st.session_state.initialized:
-            st.markdown(
-                """
-            <div style="display:flex;justify-content:flex-end;padding-top:1rem;">
-                <div class="status-pill">
-                    <span class="status-dot"></span>
-                    Data loaded
-                </div>
-            </div>
-            """,
-                unsafe_allow_html=True,
-            )
-
-
-def render_kpis():
-    """Render KPI dashboard cards"""
-    if not st.session_state.initialized:
-        return
-
-    try:
-        stats = st.session_state.data_layer.get_summary_stats()
-        o = stats.get("overall", {})
-
-        revenue = o.get("total_revenue", 0)
-        orders = o.get("total_orders", 0)
-        aov = o.get("avg_order_value", 0)
-        cancelled = o.get("cancelled_orders", 0)
-        cancel_rate = (cancelled / orders * 100) if orders > 0 else 0
-
-        st.markdown(
-            f"""
-        <div class="kpi-grid">
-            <div class="kpi-card">
-                <div class="kpi-value">₹{revenue:,.2f}</div>
-                <div class="kpi-label">Reported Revenue</div>
-                <div class="kpi-trend trend-up">Sales Data</div>
-            </div>
-            <div class="kpi-card">
-                <div class="kpi-value">{orders:,}</div>
-                <div class="kpi-label">Total Orders</div>
-                <div class="kpi-trend trend-up">Distinct IDs</div>
-            </div>
-            <div class="kpi-card">
-                <div class="kpi-value">₹{aov:,.0f}</div>
-                <div class="kpi-label">Gross order value (avg)</div>
-                <div class="kpi-trend trend-up">All orders</div>
-            </div>
-            <div class="kpi-card">
-                <div class="kpi-value">{cancel_rate:.1f}%</div>
-                <div class="kpi-label">Cancellation Rate</div>
-                <div class="kpi-trend trend-down">{cancelled:,} orders</div>
-            </div>
-        </div>
-        """,
-            unsafe_allow_html=True,
-        )
-    except Exception:
-        st.error("Unable to compute the dashboard totals.")
-
-
 def render_ai_chat():
-    st.subheader("Ask about sales")
+    st.caption("Ask about sales, products, locations and order trends across the active snapshot.")
     orch = st.session_state.orchestrator
     if not st.session_state.initialized:
         return
     if not orch:
-        st.info(
-            "Charts and reports work offline. Configure the selected model on the server to enable chat."
-        )
+        with st.container(border=True):
+            st.subheader("Assistant is offline")
+            st.write(
+                "The dashboard and reports remain available. An administrator can enable chat using Streamlit Secrets."
+            )
+            st.caption("For security, the application never asks visitors to submit an API key.")
         return
     st.caption(
         "The selected provider receives your question, aggregate results and any attached report. "
         "Review the SQL and database values before using an answer."
     )
-    if st.button("Clear chat"):
+    if st.button("Clear chat", icon=":material/delete_sweep:"):
         clear_conversation()
         st.rerun()
     for i, message in enumerate(st.session_state.messages):
@@ -412,7 +114,7 @@ def render_ai_chat():
             if message.get("chart"):
                 st.plotly_chart(message["chart"]["figure"], width="stretch", key=f"chart_{i}")
             if message.get("sql_query"):
-                with st.expander("SQL query"):
+                with st.expander("Inspect generated SQL"):
                     st.code(message["sql_query"], language="sql")
             if "pipeline_flags" in message:
                 flags = message["pipeline_flags"]
@@ -425,8 +127,11 @@ def render_ai_chat():
                     labels.append("cached")
                 if flags.get("grounding_fallback"):
                     labels.append("database only")
-                st.caption(" · ".join(labels))
+                with st.expander("Execution details"):
+                    st.caption(" · ".join(labels))
+                    st.json(message["timings"], expanded=False)
 
+    st.caption("Suggested questions")
     questions = {
         "Total revenue": "What is the total revenue?",
         "Leading states": "Top 5 states by revenue",
@@ -436,9 +141,12 @@ def render_ai_chat():
         if cell.button(label, width="stretch"):
             st.session_state.pending_question = question
     prompt = st.chat_input("Ask a question about this dataset", max_chars=500)
-    prompt = prompt or st.session_state.pop("pending_question", "")
+    suggested = st.session_state.pop("pending_question", "")
+    prompt = prompt or suggested
     if prompt:
-        with st.spinner("Checking sales data..."):
+        with st.chat_message("user"):
+            st.text(prompt)
+        with st.spinner("Planning and checking sales data...", show_time=True):
             result = orch.process_query_with_metadata(prompt, st.session_state.get("report_content"))
         st.session_state.messages.extend(
             [
@@ -458,197 +166,11 @@ def render_ai_chat():
 
 
 def render_analytics():
-    """Render analytics dashboard"""
-    st.markdown(
-        """
-    <div class="section-header">
-        <div>
-            <h2 class="section-title">Analytics Dashboard</h2>
-            <p class="section-desc">Visual insights from your retail data</p>
-        </div>
-    </div>
-    """,
-        unsafe_allow_html=True,
-    )
-
-    if not st.session_state.initialized:
-        return
-
-    try:
-        stats = st.session_state.data_layer.get_summary_stats()
-
-        # Charts row
-        col1, col2 = st.columns(2)
-
-        with col1:
-            st.markdown(
-                '<div class="chart-card"><div class="chart-header">Top 10 States by Revenue</div>',
-                unsafe_allow_html=True,
-            )
-            if stats.get("top_states"):
-                df = pd.DataFrame(stats["top_states"]).head(10)
-                fig = px.bar(
-                    df, x="state", y="revenue", color="revenue", color_continuous_scale="Viridis"
-                )
-                fig.update_layout(
-                    plot_bgcolor="rgba(0,0,0,0)",
-                    paper_bgcolor="rgba(0,0,0,0)",
-                    font_color="#e2e8f0",
-                    showlegend=False,
-                    height=350,
-                    margin=dict(l=20, r=20, t=20, b=60),
-                    xaxis=dict(tickangle=45, gridcolor="rgba(255,255,255,0.08)"),
-                    yaxis=dict(gridcolor="rgba(255,255,255,0.08)"),
-                )
-                st.plotly_chart(fig, width="stretch")
-            st.markdown("</div>", unsafe_allow_html=True)
-
-        with col2:
-            st.markdown(
-                '<div class="chart-card"><div class="chart-header">Revenue by category (top eight)</div>',
-                unsafe_allow_html=True,
-            )
-            if stats.get("by_category"):
-                df = pd.DataFrame(stats["by_category"])
-                fig = px.pie(
-                    df.head(8),
-                    values="revenue",
-                    names="category",
-                    hole=0.45,
-                    color_discrete_sequence=px.colors.sequential.Plasma,
-                )
-                fig.update_layout(
-                    plot_bgcolor="rgba(0,0,0,0)",
-                    paper_bgcolor="rgba(0,0,0,0)",
-                    font_color="#e2e8f0",
-                    height=350,
-                    margin=dict(l=20, r=20, t=20, b=20),
-                    legend=dict(orientation="v", yanchor="middle", y=0.5, font=dict(color="#e2e8f0")),
-                )
-                st.plotly_chart(fig, width="stretch")
-            st.markdown("</div>", unsafe_allow_html=True)
-
-        # Row 2: Status and Fulfillment
-        col3, col4 = st.columns(2)
-
-        with col3:
-            st.markdown(
-                '<div class="chart-card"><div class="chart-header">Order Status Distribution</div>',
-                unsafe_allow_html=True,
-            )
-            if stats.get("by_status"):
-                df_status = pd.DataFrame(stats["by_status"])
-                fig_status = px.bar(
-                    df_status,
-                    x="status",
-                    y="orders",
-                    color="status",
-                    color_discrete_sequence=px.colors.qualitative.Pastel,
-                )
-                fig_status.update_layout(
-                    plot_bgcolor="rgba(0,0,0,0)",
-                    paper_bgcolor="rgba(0,0,0,0)",
-                    font_color="#e2e8f0",
-                    height=300,
-                    margin=dict(l=20, r=20, t=10, b=40),
-                    xaxis=dict(gridcolor="rgba(255,255,255,0.08)"),
-                    yaxis=dict(gridcolor="rgba(255,255,255,0.08)"),
-                )
-                st.plotly_chart(fig_status, width="stretch")
-            st.markdown("</div>", unsafe_allow_html=True)
-
-        with col4:
-            st.markdown(
-                '<div class="chart-card"><div class="chart-header">Revenue by customer type</div>',
-                unsafe_allow_html=True,
-            )
-            fulfillment_data = stats["by_fulfillment"]
-            df_fill = pd.DataFrame(fulfillment_data)
-            fig_fill = px.pie(
-                df_fill,
-                values="revenue",
-                names="method",
-                hole=0.4,
-                color_discrete_sequence=["#6366f1", "#a855f7"],
-            )
-            fig_fill.update_layout(
-                plot_bgcolor="rgba(0,0,0,0)",
-                paper_bgcolor="rgba(0,0,0,0)",
-                font_color="#e2e8f0",
-                height=300,
-                margin=dict(l=20, r=20, t=10, b=10),
-                legend=dict(font=dict(color="#e2e8f0")),
-            )
-            st.plotly_chart(fig_fill, width="stretch")
-            st.markdown("</div>", unsafe_allow_html=True)
-
-        # Trend chart
-        st.markdown(
-            '<div class="chart-card"><div class="chart-header">Revenue and estimated profit (30% of revenue)</div>',
-            unsafe_allow_html=True,
+    if st.session_state.initialized:
+        render_overview(
+            st.session_state.data_layer,
+            raw_preview=settings.enable_raw_preview and st.session_state.access.can_upload,
         )
-        if stats.get("monthly_trend"):
-            df = pd.DataFrame(stats["monthly_trend"])
-            df["period"] = df["year"].astype(str) + "-" + df["month"].astype(str).str.zfill(2)
-
-            fig = go.Figure()
-            fig.add_trace(
-                go.Scatter(
-                    x=df["period"],
-                    y=df["revenue"],
-                    name="Revenue",
-                    mode="lines+markers",
-                    line=dict(color="#8b5cf6", width=3),
-                    fill="tozeroy",
-                    fillcolor="rgba(139, 92, 246, 0.2)",
-                )
-            )
-            fig.add_trace(
-                go.Scatter(
-                    x=df["period"],
-                    y=df["profit"],
-                    name="Estimated profit",
-                    mode="lines+markers",
-                    line=dict(color="#4ade80", width=3),
-                )
-            )
-            fig.update_layout(
-                plot_bgcolor="rgba(0,0,0,0)",
-                paper_bgcolor="rgba(0,0,0,0)",
-                font_color="#e2e8f0",
-                height=280,
-                margin=dict(l=20, r=20, t=10, b=20),
-                legend=dict(orientation="h", yanchor="bottom", y=1.02, font=dict(color="#e2e8f0")),
-                xaxis=dict(gridcolor="rgba(255,255,255,0.08)"),
-                yaxis=dict(gridcolor="rgba(255,255,255,0.15)"),
-            )
-            st.plotly_chart(fig, width="stretch")
-        st.markdown("</div>", unsafe_allow_html=True)
-
-        # Detailed Tables Section
-        st.markdown("### Regional and Category Analysis")
-        col1, col2 = st.columns(2)
-        with col1:
-            st.markdown("**State Performance**")
-            if stats.get("top_states"):
-                df = pd.DataFrame(stats["top_states"]).head(10)
-                df["revenue"] = df["revenue"].apply(lambda x: f"₹{x:,.0f}")
-                df["orders"] = df["orders"].apply(lambda x: f"{x:,}")
-                st.dataframe(df, width="stretch", hide_index=True)
-
-        with col2:
-            st.markdown("**Category Performance**")
-            if stats.get("by_category"):
-                df = pd.DataFrame(stats["by_category"])
-                df["revenue"] = df["revenue"].apply(lambda x: f"₹{x:,.0f}")
-                df["orders"] = df["orders"].apply(lambda x: f"{x:,}")
-                st.dataframe(df, width="stretch", hide_index=True)
-
-        if settings.enable_raw_preview and st.session_state.access.can_upload:
-            with st.expander("Reporting columns, up to 500 lines"):
-                st.dataframe(st.session_state.data_layer.get_raw_data(), width="stretch")
-    except Exception:
-        st.error("Charts are unavailable for this dataset.")
 
 
 def render_data_upload():
@@ -783,7 +305,7 @@ def main():
     init_session(access)
     data = st.session_state.data_layer
     orch = st.session_state.orchestrator
-    pages = {"AI Assistant": render_ai_chat, "Analytics": render_analytics}
+    pages = {"Analytics": render_analytics, "AI Assistant": render_ai_chat}
     if access.can_upload:
         pages["Data Upload"] = render_data_upload
     pages.update(
@@ -794,14 +316,15 @@ def main():
         }
     )
     with st.sidebar:
-        st.subheader("Retail Insights")
+        st.markdown("### Retail Insights")
+        st.caption("Analytics workspace")
         page = st.radio("Select section", list(pages), label_visibility="collapsed")
         st.divider()
         if data.version:
             totals = data.get_summary_stats()["overall"]
             st.caption(f"{totals['rows']:,} sales lines · {totals['date_range']}")
         if orch:
-            st.caption(f"Chat provider · {configured_provider()}")
+            st.caption(f"Assistant configured · {configured_provider()}")
             with st.expander("Session performance"):
                 stats = orch.memory.get_session_analytics()
                 st.write(f"Cache hits · {stats['cache']['hits']}")
@@ -819,7 +342,29 @@ def main():
         if st.button("Reset session", width="stretch"):
             reset_session()
             st.rerun()
-    render_hero()
+    titles = {
+        "Analytics": (
+            "Sales overview",
+            "Track revenue, orders and performance across your retail dataset.",
+        ),
+        "AI Assistant": (
+            "AI Assistant",
+            "Explore the active sales snapshot with the analytical workflow.",
+        ),
+        "Data Upload": ("Data management", "Validate and replace your private session snapshot."),
+        "Architecture": (
+            "Workflow architecture",
+            "Trace the path from a question to an analytical result.",
+        ),
+        "Evaluation": (
+            "Quality & diagnostics",
+            "Inspect observed checks and timings for this session.",
+        ),
+        "Reports": ("Reports", "Generate a summary from the full active sales snapshot."),
+    }
+    title, subtitle = titles[page]
+    st.title(title)
+    st.caption(subtitle)
     if "notice" in st.session_state:
         st.success(st.session_state.pop("notice"))
     if not data.version:
@@ -827,13 +372,12 @@ def main():
             "No valid sales dataset is loaded. Check the server data path or upload a compatible file."
         )
     if data.excluded_rows:
-        st.info(f"Excluded {data.excluded_rows:,} international rows from this INR snapshot.")
-    if data.version and page in {"AI Assistant", "Analytics"}:
+        st.caption(f"Excluded {data.excluded_rows:,} international sales lines from this INR snapshot.")
+    if data.version and page == "AI Assistant":
         note = revenue_note(data.get_summary_stats()["overall"])
         if note:
             st.warning(note)
-    if page == "AI Assistant":
-        render_kpis()
+
     pages[page]()
 
 

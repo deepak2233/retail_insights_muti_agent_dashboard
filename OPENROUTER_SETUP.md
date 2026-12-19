@@ -1,20 +1,31 @@
-# OpenRouter configuration
+# OpenRouter on Streamlit
 
-The application uses an OpenAI-compatible client for OpenRouter. Store the following settings on the server. Replace both placeholders with a key and an approved model identifier available to your account.
+The dashboard works without a model. To enable the assistant, use the server's
+Streamlit Secrets. From your [Community Cloud workspace](https://share.streamlit.io/),
+open the app settings and choose Secrets. Preserve any unrelated existing settings.
+Set the following top-level TOML entries using your own approved model identifier
+and key directly in the settings editor.
 
-```dotenv
-LLM_PROVIDER=openai
-OPENAI_BASE_URL=https://openrouter.ai/api/v1
-OPENAI_API_KEY=replace-with-an-openrouter-key
-OPENAI_MODEL=publisher/model-id
+```toml
+LLM_PROVIDER = "openrouter"
+OPENROUTER_API_KEY = "replace-with-your-key"
+OPENROUTER_MODEL = "publisher/model-id"
 ```
 
-Use an OpenRouter key for this endpoint. Keep it outside version control. Restart Streamlit after changing provider settings.
+Save the settings and reopen the app. For local development, these same entries can
+go in an untracked `.streamlit/secrets.toml` file. Do not paste the key into chat,
+commit it, or store it in browser/session state.
 
-1. Confirm that the routing, retention and data handling of the selected model meet your organization's policy.
-2. Use a synthetic snapshot and ask for total revenue.
-3. Check the generated SQL and compare the value with `python test_data_only.py`.
+The dedicated provider uses a fixed HTTPS endpoint at
+`https://openrouter.ai/api/v1`. Existing explicit OpenAI-compatible provider
+configuration remains supported. There is no automatic retry to a different provider.
+If no provider is explicitly selected, an existing OpenRouter key selects OpenRouter.
 
-The client sends the request to the configured endpoint. OpenRouter may separately route requests to upstream providers. Confirm the [provider routing settings](https://openrouter.ai/docs/features/provider-routing) for the account. If planning fails, the app stops the question. If explanation fails after successful SQL execution, it displays the database result.
+Select an approved model that supports chat completions and adequate output length.
+The assistant displays its configuration state separately from actual query success.
+Check the generated SQL and compare a small known result with the dashboard.
+Before allowing public traffic to use a paid key, protect the app with OIDC or
+Community Cloud private access and set key-level spend limits and quotas.
 
-Return to [setup and operations](docs/SETUP_GUIDE.md).
+[Streamlit secrets guide](https://docs.streamlit.io/deploy/streamlit-community-cloud/deploy-your-app/secrets-management)
+ · [Setup and operations](docs/SETUP_GUIDE.md)

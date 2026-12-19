@@ -4,13 +4,18 @@ from config import get_secret, settings
 
 
 def configured_provider():
-    return str(get_secret("LLM_PROVIDER", settings.llm_provider)).lower()
+    explicit = get_secret("LLM_PROVIDER")
+    if explicit:
+        return str(explicit).strip().lower()
+    if get_secret("OPENROUTER_API_KEY"):
+        return "openrouter"
+    return settings.llm_provider
 
 
 def get_llm(temperature=None, model=None):
     provider = configured_provider()
     key = get_secret(f"{provider.upper()}_API_KEY")
-    if not key or str(key).startswith("your_"):
+    if not isinstance(key, str) or not key.strip() or key.startswith(("your_", "replace-with-")):
         raise ValueError("The selected model provider requires a server-side key.")
     options = {
         "temperature": settings.temperature if temperature is None else temperature,
@@ -24,6 +29,18 @@ def get_llm(temperature=None, model=None):
         return ChatGoogleGenerativeAI(
             model=model or get_secret("GEMINI_MODEL", settings.gemini_model),
             google_api_key=key,
+            **options,
+        )
+    if provider == "openrouter":
+        from langchain_openai import ChatOpenAI
+
+        name = model or get_secret("OPENROUTER_MODEL")
+        if not name or name == "publisher/model-id":
+            raise ValueError("Set OPENROUTER_MODEL to the approved model identifier.")
+        return ChatOpenAI(
+            model=name,
+            api_key=key,
+            base_url="https://openrouter.ai/api/v1",
             **options,
         )
     if provider in {"openai", "groq"}:
