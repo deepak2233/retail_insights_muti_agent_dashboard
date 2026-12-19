@@ -60,6 +60,7 @@ class QueryResolutionAgent:
             + ", ".join(sorted(COLUMNS))
             + f". Available years: {years or 'check filters'}. "
             "state is the region. Revenue is the supplied INR value, zero on cancelled lines. "
+            "Reported revenue may include returned lines. Never infer refunds. "
             "estimated_profit is an estimate of 30% of revenue. Amount is gross line value. "
             "Use COUNT(DISTINCT order_id) for order counts. "
             "Average order value = SUM(amount) / NULLIF(COUNT(DISTINCT order_id), 0). "

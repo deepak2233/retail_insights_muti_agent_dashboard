@@ -187,3 +187,62 @@ def test_business_labels_are_not_quantities():
     from utils.hallucination_prevention import supported_numbers
 
     assert supported_numbers("B2B and B2C revenue was 300.", [{"value": 300}])
+
+
+@pytest.mark.parametrize(
+    ("question", "fragment"),
+    [
+        ("Count orders above ₹2000", "₹2000"),
+        ("Count orders over INR 2050", "INR 2050"),
+        ("Count orders with amount < 2000 and quantity > 2", "< 2000 and quantity > 2"),
+        ("Show revenue for Sports in 2022", "Sports"),
+        ("How much was the drop in revenue?", "drop in revenue"),
+        ("What is revenue per order?", "per order"),
+    ],
+)
+def test_retail_filters_reach_the_planner_unchanged(scenario, question, fragment):
+    scenario.run(question)
+    assert len(scenario.prompts) == 1
+    assert fragment in scenario.prompts[0].split("Current question:")[-1]
+
+
+def test_amount_does_not_hide_out_of_range_year(scenario):
+    result = scenario.run("Count orders above ₹2000 in 2030")
+    assert "2030" in result["answer"]
+    assert result["pipeline_flags"]["guardrail_type"] == "date_out_of_range"
+    assert not scenario.prompts
+
+
+def test_no_session_data_before_sign_in(scenario, monkeypatch):
+    monkeypatch.setenv("AUTH_REQUIRED", "true")
+    app = AppTest.from_file(APP, default_timeout=30).run()
+    assert not app.exception and not app.radio and not app.chat_input
+    assert "data_layer" not in app.session_state
+
+
+def test_browser_role_changes_reset_workflow(scenario, monkeypatch):
+    from types import SimpleNamespace
+
+    import streamlit as st
+
+    monkeypatch.setenv("AUTH_REQUIRED", "true")
+    monkeypatch.setenv("ALLOWED_EMAILS", "owner@example.com,viewer@example.com")
+    monkeypatch.setenv("UPLOAD_EMAILS", "owner@example.com")
+    app = AppTest.from_file(APP, default_timeout=30)
+
+    def sign_in(email):
+        claims = {"sub": email, "email": email, "email_verified": True, "exp": time.time() + 300}
+        monkeypatch.setattr(st, "user", SimpleNamespace(is_logged_in=True, to_dict=lambda: claims))
+        app.run()
+        assert not app.exception
+
+    sign_in("owner@example.com")
+    assert "Data Upload" in app.radio[0].options
+    owner = app.session_state["orchestrator"]
+    app.chat_input[0].set_value(QUESTION).run()
+    sign_in("viewer@example.com")
+    assert "Data Upload" not in app.radio[0].options
+    assert app.session_state["orchestrator"] is not owner
+    assert len(app.session_state["messages"]) == 1
+    sign_in("denied@example.com")
+    assert app.error and "data_layer" not in app.session_state

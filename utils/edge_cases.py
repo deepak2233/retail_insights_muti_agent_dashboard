@@ -4,7 +4,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -52,14 +52,9 @@ class EdgeCaseHandler:
         self.data_layer = data_layer
         self.rate_limiter = RateLimiter(max_requests=15, window_seconds=60)
 
-        # Cached data from DB
-        self._categories: Optional[List[str]] = None
-        self._states: Optional[List[str]] = None
-        self._date_range: Optional[Tuple[int, int]] = None
-
         # Out of scope patterns
         self.out_of_scope_patterns = [
-            r"\b(weather|news|sports|politics|recipes?|movies?|music|games?)\b",
+            r"\b(weather|news|politics|recipes?|movies?|music|games?)\b",
             r"\b(who is|what is the capital|tell me about|biography)\b",
             r"\b(joke|story|poem|song|lyrics)\b",
             r"\b(calculate|compute|solve)(?!.*\b(sales|revenue|profit|orders?)\b)\b",
@@ -333,7 +328,19 @@ class EdgeCaseHandler:
     def _check_date_range(self, question: str) -> Optional[EdgeCaseResult]:
         """Check if requested date range is available in data."""
         year_pattern = re.compile(r"\b(20\d{2})\b")
-        years = [int(y) for y in year_pattern.findall(question)]
+        # Four-digit INR amounts and count thresholds can look like calendar years.
+        threshold = re.compile(
+            r"(?:₹|\brs\.?|\binr|\brupees?|[<>]=?|\b(?:above|below|over|under|"
+            r"at least|at most|more than|less than|greater than|exceeding|top|bottom))\s*$",
+            re.IGNORECASE,
+        )
+        years = []
+        for match in year_pattern.finditer(question):
+            if threshold.search(question[: match.start()]) or re.match(
+                r"\s*(?:inr\b|rupees?\b|rs\b|₹)", question[match.end() :], re.I
+            ):
+                continue
+            years.append(int(match.group()))
 
         available_range = self._get_date_range()
         if not available_range:

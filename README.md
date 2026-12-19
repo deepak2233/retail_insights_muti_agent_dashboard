@@ -60,7 +60,9 @@ The first eight columns are required. Supply ISO dates and nonnegative amounts a
 | Cancellation rate | Orders with at least one cancelled line divided by all orders | 50% |
 | Estimated profit | Revenue multiplied by an assumed 30% margin | ₹300 |
 
-The margin is an illustration. Reconcile revenue and returns with your source system before using the figures for decisions. Separate category counts can overlap when one order contains several categories.
+The margin is an illustration. State names are normalized for case and spacing. Separate category counts can overlap when one order contains several categories.
+
+> **Reported revenue includes returns.** In the [bundled snapshot](docs/TEST_RESULTS.md#bundled-snapshot), 1,851 lines marked “Shipped - Returned to Seller” contribute ₹1,205,590 to the source revenue. The app discloses this amount and preserves the source figures. Check the refund ledger before reporting net sales.
 
 ## Architecture
 

@@ -16,6 +16,7 @@ from agents.response_agent import ResponseAgent
 from agents.router_agent import RouterAgent
 from agents.validation_agent import ValidationAgent
 from config import settings
+from utils.data_layer import revenue_note
 from utils.edge_cases import EdgeCaseHandler
 from utils.evaluation import EvaluationFramework
 from utils.hallucination_prevention import FactExtractor
@@ -400,11 +401,15 @@ def snapshot_report(data_layer):
     lines = [
         "# Retail insights",
         totals["date_range"],
-        f"Revenue (INR): {totals['total_revenue']:,.2f}",
+        f"Reported revenue (INR): {totals['total_revenue']:,.2f}",
         f"Estimated profit (30% of revenue, INR): {totals['total_profit']:,.2f}",
         f"Orders: {totals['total_orders']:,}",
         f"Orders with cancellations: {totals['cancelled_orders']:,}",
     ]
+    if data_layer.excluded_rows:
+        lines.append(f"International lines excluded from totals: {data_layer.excluded_rows:,}")
+    if note := revenue_note(totals):
+        lines.append(note)
     for key, label in [("top_states", "state"), ("by_category", "category")]:
         lines.append(f"## Leading {label} results by revenue")
         lines.extend(f"* {row[label]}: INR {row['revenue']:,.2f}" for row in stats[key][:5])

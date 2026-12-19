@@ -145,3 +145,28 @@ def test_invalid_import_preserves_no_fabricated_values(scenario):
     with pytest.raises(ValueError):
         DataIngestionPipeline()._data_quality_checks(frame)
     assert frame.loc[0, "amount"] == -1
+
+
+def test_normalized_state_names_do_not_split_totals(scenario):
+    frame = pd.read_csv(scenario.csv)
+    frame["state"] = ["  Tamil   Nadu ", "TAMIL NADU"]
+    assert scenario.data.load_frame(frame)
+    assert scenario.data.get_summary_stats()["top_states"] == [
+        {"state": "TAMIL NADU", "orders": 2, "revenue": 300}
+    ]
+
+
+def test_report_discloses_returned_revenue_without_subtracting_it(scenario):
+    from agents.orchestrator import snapshot_report
+
+    frame = pd.read_csv(scenario.csv)
+    frame.loc[0, "status"] = "Shipped - Returned to Seller"
+    assert scenario.data.load_frame(frame)
+    totals = scenario.data.get_summary_stats()["overall"]
+    assert (totals["returned_lines"], totals["returned_revenue"], totals["total_revenue"]) == (
+        1,
+        100,
+        300,
+    )
+    report = snapshot_report(scenario.data)
+    assert "includes INR 100.00" in report and "Reported revenue (INR): 300.00" in report

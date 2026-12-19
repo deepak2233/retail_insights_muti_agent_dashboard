@@ -11,7 +11,7 @@ import streamlit as st
 from agents.orchestrator import get_orchestrator
 from config import get_secret, settings
 from utils.access import Access, authorize
-from utils.data_layer import REQUIRED, get_data_layer, read_upload
+from utils.data_layer import REQUIRED, get_data_layer, read_upload, revenue_note
 from utils.llm_utils import configured_provider
 
 # ============================================================================
@@ -363,7 +363,7 @@ def render_kpis():
         <div class="kpi-grid">
             <div class="kpi-card">
                 <div class="kpi-value">₹{revenue:,.2f}</div>
-                <div class="kpi-label">Total Revenue</div>
+                <div class="kpi-label">Reported Revenue</div>
                 <div class="kpi-trend trend-up">Sales Data</div>
             </div>
             <div class="kpi-card">
@@ -828,6 +828,10 @@ def main():
         )
     if data.excluded_rows:
         st.info(f"Excluded {data.excluded_rows:,} international rows from this INR snapshot.")
+    if data.version and page in {"AI Assistant", "Analytics"}:
+        note = revenue_note(data.get_summary_stats()["overall"])
+        if note:
+            st.warning(note)
     if page == "AI Assistant":
         render_kpis()
     pages[page]()

@@ -77,7 +77,6 @@ class QueryPreprocessor:
         "break down by": "group by",
         "broken down by": "group by",
         "split by": "group by",
-        "per": "group by",
         "breakdown": "group by",
         # Status synonyms
         "pending orders": "orders where status is pending",
@@ -190,7 +189,8 @@ class QueryPreprocessor:
 
     # --- Injection / attack patterns ---
     INJECTION_PATTERNS = [
-        r"(?:DROP|DELETE|INSERT|UPDATE|ALTER|CREATE|TRUNCATE)\s+",
+        r"\b(?:drop|alter|create|truncate)\s+(?:table|view|schema|database|index)\b",
+        r"\b(?:delete\s+from|insert\s+into|update\s+\w+\s+set)\b",
         r";\s*--",
         r"UNION\s+SELECT",
         r"<script",
@@ -212,9 +212,6 @@ class QueryPreprocessor:
         self.data_layer = data_layer
         self._vocab_set = set(self.RETAIL_VOCABULARY)
         self._injection_re = re.compile("|".join(self.INJECTION_PATTERNS), re.IGNORECASE)
-        # Cache for dynamic vocabulary from DB
-        self._db_categories: Optional[List[str]] = None
-        self._db_states: Optional[List[str]] = None
 
     # ──────────────────────────────────────────────
     # Public API
@@ -290,7 +287,7 @@ class QueryPreprocessor:
 
         # Strip HTML entities and tags
         cleaned = html.unescape(query)
-        cleaned = re.sub(r"<[^>]+>", "", cleaned)
+        cleaned = re.sub(r"</?[a-zA-Z][a-zA-Z0-9:-]*(?:\s[^<>]*)?/?>", "", cleaned)
         if cleaned != query:
             sanitized = True
 
@@ -328,7 +325,7 @@ class QueryPreprocessor:
         """Fuzzy-match words against retail vocabulary."""
         corrections = []
 
-        # Build extended vocabulary from DB if available
+        # Avoid rewriting a question based on user-uploaded records.
         vocab = self._get_extended_vocabulary()
 
         words = query.split()

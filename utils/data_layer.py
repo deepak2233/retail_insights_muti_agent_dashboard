@@ -81,6 +81,9 @@ def reporting_frame(frame: pd.DataFrame) -> pd.DataFrame:
         if values.str.len().gt(200).any() or (col == "order_id" and values.eq("").any()):
             raise ValueError("Invalid identifier or label length.")
         df[col] = values.fillna("Unknown").replace("", "Unknown")
+    # Combine spelling variants caused only by case or spacing. Mapping aliases
+    # such as state abbreviations requires an approved geographic reference.
+    df["state"] = df["state"].str.replace(r"\s+", " ", regex=True).str.upper()
     df["year"], df["month"], df["quarter"] = df.date.dt.year, df.date.dt.month, df.date.dt.quarter
     df["month_name"] = df.date.dt.month_name()
     df["quarter_name"] = "Q" + df.quarter.astype(str)
@@ -215,7 +218,9 @@ class DataLayer:
             row = self.conn.execute("""
                 SELECT COUNT(DISTINCT order_id), SUM(revenue), SUM(estimated_profit),
                        SUM(amount) / COUNT(DISTINCT order_id), MIN(date), MAX(date),
-                       COUNT(DISTINCT CASE WHEN is_cancelled THEN order_id END), COUNT(*)
+                       COUNT(DISTINCT CASE WHEN is_cancelled THEN order_id END), COUNT(*),
+                       COUNT(*) FILTER (WHERE status ILIKE '%returned%'),
+                       COALESCE(SUM(revenue) FILTER (WHERE status ILIKE '%returned%'), 0)
                 FROM sales
             """).fetchone()
             stats = {
@@ -227,6 +232,8 @@ class DataLayer:
                     "date_range": f"{row[4]:%Y-%m-%d} to {row[5]:%Y-%m-%d}",
                     "cancelled_orders": row[6],
                     "rows": row[7],
+                    "returned_lines": row[8],
+                    "returned_revenue": round(row[9], 2),
                 }
             }
             queries = {
@@ -259,6 +266,17 @@ class DataLayer:
 
     def __exit__(self, *_):
         self.close()
+
+
+def revenue_note(totals):
+    """Surface the source's treatment of returns without inventing a refund policy."""
+    if not totals.get("returned_revenue"):
+        return ""
+    return (
+        f"Reported revenue includes INR {totals['returned_revenue']:,.2f} across "
+        f"{totals['returned_lines']:,} lines with a returned status. "
+        "Confirm refunds with the source system before using this as net revenue."
+    )
 
 
 def get_data_layer():

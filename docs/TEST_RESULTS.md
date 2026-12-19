@@ -14,6 +14,24 @@ python demo_system.py
 
 The last two commands read the configured snapshot. Test output changes with the snapshot and the checked-out revision. Record both identifiers with release results.
 
+## Bundled snapshot
+
+The following baseline applies to CSV Git blob `ee2f76ce3e0ff8b0fd82f4c1f2cb901f6d7fd19b`. Run `python test_data_only.py` and `python demo_system.py` with the default data path to reproduce the summary. The date range covers 31 March through 29 June 2022.
+
+| Check | Expected |
+| --- | ---: |
+| Source lines | 120,379 |
+| Excluded international lines | 1 |
+| Included lines and distinct orders | 120,378 each |
+| Orders with cancellations | 17,185 |
+| Cancellation rate | 14.276% |
+| Gross order amount | ₹73,410,501.40 |
+| Gross average order value | ₹609.83 |
+| Reported revenue | ₹66,997,478.00 |
+| Revenue on 1,851 returned lines, already included above | ₹1,205,590.00 |
+
+These totals reconcile to the recorded fields in this file. Refunds, alternate state names and any upstream loss of order lines require source-system reconciliation. The application normalizes case and whitespace in state names and leaves spelling variants and abbreviations distinct.
+
 ## Regression coverage
 
 | Surface | Expected behavior | Tests |
